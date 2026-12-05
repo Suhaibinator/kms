@@ -111,18 +111,18 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
-    "@playwright/test": "1.65.1",
+    "@playwright/test": "1.65.2",
     "@testing-library/react": "^16.3.3",
-    "@types/node": "^26.6.10",
+    "@types/node": "^26.6.11",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitest/coverage-v8": "^5.1.2",
     "happy-dom": "^21.0.4",
-    "next": "^16.4.6",
+    "next": "^16.5.0",
     "protoc": "36.2.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "ts-proto": "^2.23.9",
+    "ts-proto": "^2.23.11",
     "typescript": "^7.0.2",
     "vitest": "^5.0.0"
   }
