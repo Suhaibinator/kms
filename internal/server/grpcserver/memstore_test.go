@@ -712,7 +712,7 @@ func (m *memStore) ListChangesSince(_ context.Context, since uint64, limit int) 
 	return out, nil
 }
 
-func (m *memStore) PruneChangeLog(_ context.Context, _ time.Duration, _ int) (int, error) {
+func (m *memStore) PruneChangeLogThrough(_ context.Context, _ time.Duration, _ int, _ uint64) (int, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.pruneCalls++

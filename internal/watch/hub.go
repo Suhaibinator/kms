@@ -447,7 +447,9 @@ func (h *Hub) dropExpired() {
 
 // pruneChangeLog trims the change log per the retention policy.
 func (h *Hub) pruneChangeLog(ctx context.Context) {
-	n, err := h.store.PruneChangeLog(ctx, h.opts.RetainDuration, h.opts.RetainRows)
+	// A wake may still be queued or a read retry pending. The delete must
+	// respect the dispatch cursor even if more writes commit during pruning.
+	n, err := h.store.PruneChangeLogThrough(ctx, h.opts.RetainDuration, h.opts.RetainRows, h.cursor.Load())
 	if err != nil {
 		h.log.Error("watch hub: pruning change log", zap.Error(err))
 		return

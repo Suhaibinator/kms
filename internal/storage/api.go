@@ -482,10 +482,9 @@ type Store interface {
 	// ListChangesSince returns entries with revision > since, ascending,
 	// up to limit.
 	ListChangesSince(ctx context.Context, since uint64, limit int) ([]domain.ChangeLogEntry, error)
-	// PruneChangeLog deletes entries older than keepDuration AND beyond
-	// maxRows most recent, whichever retains fewer rows. Revisions are never
-	// reused after pruning.
-	PruneChangeLog(ctx context.Context, keepDuration time.Duration, maxRows int) (int, error)
+	// PruneChangeLogThrough applies the age and row limits only to revisions
+	// at or below through. The hub must dispatch newer rows before pruning them.
+	PruneChangeLogThrough(ctx context.Context, keepDuration time.Duration, maxRows int, through uint64) (int, error)
 	// SnapshotParameters returns, in one consistent read transaction, the
 	// current revision and the "current" value of every parameter in the given
 	// namespaces (WHERE namespace_id IN (...)). Authorization is namespace-level,
