@@ -2,6 +2,14 @@ import { expect, test } from "@playwright/test";
 import { incidentState, mockConsole } from "./fakes/console-api";
 
 test("manage a secret version in place", async ({ page }) => {
+  // The skeleton and the loaded workspace reuse the same Tabs instance.
+  const tabWarnings: string[] = [];
+  page.on("console", (message) => {
+    const text = message.text();
+    if (/uncontrolled value state of Tabs|default value state of an uncontrolled Tabs/.test(text)) {
+      tabWarnings.push(text);
+    }
+  });
   const state = incidentState();
   await mockConsole(page, state);
 
@@ -32,7 +40,10 @@ test("manage a secret version in place", async ({ page }) => {
   );
   expect(hasPageOverflow).toBe(false);
 
-  await workspace.getByRole("tab", { name: "Versions" }).click();
+  const versions = workspace.getByRole("tab", { name: "Versions" });
+  await versions.click();
+  await expect(versions).toHaveAttribute("aria-selected", "true");
+  expect(tabWarnings).toEqual([]);
   await workspace.getByRole("button", { name: "New version" }).click();
   const versionDialog = page.getByRole("dialog", { name: "New secret version" });
   await versionDialog.getByPlaceholder("secret value…").fill("rotated-value");

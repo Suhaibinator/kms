@@ -67,9 +67,11 @@ export function useNamespaceIndex<T>(
   errorRef.current = onError;
 
   const invalidate = useCallback(() => {
+    // A pending response must not repopulate the cache before the next effect.
+    request.abort();
     cache.current = null;
     setGeneration((current) => current + 1);
-  }, []);
+  }, [request]);
 
   // Loading from an effect is fine here; only `replaceQuery` is forbidden in
   // one (see lib/url.ts), and this hook never touches the URL.
@@ -112,9 +114,12 @@ export function useNamespaceIndex<T>(
           if (!run.current) return;
           all.push(...res.items);
           const next = res.next;
-          if (!next || seen.has(next)) {
+          if (!next) {
             complete = true;
             break;
+          }
+          if (seen.has(next)) {
+            throw new Error("Search pagination returned a repeated page token.");
           }
           seen.add(next);
           token = next;
@@ -130,6 +135,9 @@ export function useNamespaceIndex<T>(
         setState({ scope, rows: [], complete: true, loading: false, ready: false, error });
       }
     })();
+    // Closing search or returning to a cached scope starts no new request,
+    // so begin() alone cannot invalidate a late result from this walk.
+    return request.abort;
   }, [scope, enabled, generation, request]);
 
   const current = state.scope === scope ? state : idle<T>(scope);

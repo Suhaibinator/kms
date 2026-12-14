@@ -41,22 +41,20 @@ import {
 import { bulkSummary, runBulk } from "@/lib/bulk";
 import { crumbs } from "@/lib/crumbs";
 import { formatUnixMs } from "@/lib/format";
-import { useCursorPagination, useLatestRequest, useNamespaces, useQueryParams } from "@/lib/hooks";
+import { useCursorPagination, useLatestRequest, useNamespaces } from "@/lib/hooks";
 import {
   buildSearchIndex,
   INDEX_MAX_PAGES,
   INDEX_PAGE_SIZE,
-  SEARCH_DEBOUNCE_MS,
   SEARCH_RESULT_LIMIT,
   searchIndex,
 } from "@/lib/key-search";
 import { links } from "@/lib/links";
-import { useRestoreWorkspace } from "@/lib/navigation-namespace";
 import { isProductionEnvironment } from "@/lib/readiness";
 import type { SortColumn } from "@/lib/sort";
 import type { SecretMetadata } from "@/lib/types";
-import { useQueryReplace } from "@/lib/url";
 import { useNamespaceIndex } from "@/lib/useNamespaceIndex";
+import { useNamespaceSearch } from "@/lib/useNamespaceSearch";
 import { shouldOpenWorkspace } from "@/lib/workspace";
 
 function currentVersion(s: SecretMetadata): number | null {
@@ -64,20 +62,11 @@ function currentVersion(s: SecretMetadata): number | null {
   return typeof c === "number" ? c : null;
 }
 
-const NO_NS: NamespaceSelection = { env: "", app: "" };
-
 /** Identifies the browse list a response belongs to, so a stale one cannot
  *  mark a different namespace/page as loaded. The search query is deliberately
  *  absent: searching does not refetch this list. */
 function requestScope(selection: NamespaceSelection, token: string): string {
   return JSON.stringify([selection.env, selection.app, token]);
-}
-
-/** What the URL seeding effect compares against. It carries the query so an
- *  internal `?q=` replacement is recognised as this page's own work, and the
- *  namespace so an external navigation still resets the box. */
-function seedScope(selection: NamespaceSelection, query: string): string {
-  return JSON.stringify([selection.env, selection.app, query]);
 }
 
 /** How much of the namespace the index can hold, for the truncation note. */
@@ -106,25 +95,18 @@ export default function SecretsPage() {
   const toast = useToast();
   const { identity } = useAuth();
   const { namespaces, error: nsError } = useNamespaces();
-  const { values: queryValues, ready: queryReady } = useQueryParams([
-    "env",
-    "app",
-    "q",
-    "key_prefix",
-  ]);
-  const replaceQuery = useQueryReplace("/secrets");
-  // A bare arrival resumes the current workspace through the URL; the seeding
-  // effect below then picks it up like any deep link.
-  const restoringWorkspace = useRestoreWorkspace("/secrets");
   const sort = useSort<SecretMetadata>("/secrets", COLUMNS);
 
-  const [ns, setNs] = useState<NamespaceSelection>(NO_NS);
-  // What the box holds right now, and what the ranker has been told about —
-  // the second lands one debounce after the last keystroke.
-  const [searchInput, setSearchInput] = useState("");
-  const [query, setQuery] = useState("");
-  const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
+  const {
+    ns,
+    searchInput,
+    query,
+    onSelectNamespace,
+    onSearchChange,
+    clearSearch,
+    awaitingDeepLink,
+  } = useNamespaceSearch("/secrets");
+  const [browseFailed, setBrowseFailed] = useState(false);
   const [secrets, setSecrets] = useState<SecretMetadata[]>([]);
   const [loading, setLoading] = useState(false);
   const [loadedScope, setLoadedScope] = useState("");
@@ -141,35 +123,7 @@ export default function SecretsPage() {
 
   // No query here: clearing a search returns to the page you were browsing.
   const paging = useCursorPagination(JSON.stringify([ns.env, ns.app]));
-  const { pageToken, setNextToken } = paging;
-
-  const [seeded, setSeeded] = useState(false);
-  const appliedScope = useRef<string | null>(null);
-  useEffect(() => {
-    if (!queryReady) return;
-    setSeeded(true);
-    const env = queryValues.env ?? "";
-    const app = queryValues.app ?? "";
-    // `key_prefix` is the old filter's parameter: a bookmarked link still
-    // opens, now as a search for the same text.
-    const q = queryValues.q ?? queryValues.key_prefix ?? "";
-    const scope = seedScope({ env, app }, q);
-    // An internal replace can acknowledge an applied search after the user
-    // has started typing the next draft. Only external scope changes reset it.
-    if (appliedScope.current === scope) return;
-    appliedScope.current = scope;
-    setNs((current) => (current.env === env && current.app === app ? current : { env, app }));
-    setSearchInput(q);
-    setQuery(q);
-  }, [queryReady, queryValues]);
-
-  // A pending keystroke must not commit after the page is gone.
-  useEffect(
-    () => () => {
-      if (searchTimer.current) clearTimeout(searchTimer.current);
-    },
-    [],
-  );
+  const { pageToken, setNextToken, previous } = paging;
 
   useEffect(() => {
     if (nsError) toast.error(nsError, "Failed to load environments");
@@ -180,6 +134,7 @@ export default function SecretsPage() {
   const load = useCallback(
     async (token: string, selection: NamespaceSelection) => {
       const run = request.begin();
+      setBrowseFailed(false);
       const scope = requestScope(selection, token);
       if (!selection.env || !selection.app) {
         setSecrets([]);
@@ -198,9 +153,13 @@ export default function SecretsPage() {
           { signal: run.signal },
         );
         if (!run.current) return;
-        setSecrets(res.secrets ?? []);
+        const loaded = res.secrets ?? [];
+        setSecrets(loaded);
         setNextToken(res.next_page_token ?? "");
         setLoadedScope(scope);
+        // The last page can disappear after a deletion or between requests.
+        // An empty trailing page says nothing about the rest of the namespace.
+        if (token && !loaded.length && !res.next_page_token) previous();
       } catch (err) {
         if (!run.current || isAbortError(err)) return;
         // Leaving the previous namespace's rows on screen under the new header
@@ -208,12 +167,13 @@ export default function SecretsPage() {
         setSecrets([]);
         setNextToken("");
         setLoadedScope(scope);
+        setBrowseFailed(true);
         toast.error(err, "Failed to load secrets");
       } finally {
         if (run.current) setLoading(false);
       }
     },
-    [request, setNextToken, toast],
+    [request, setNextToken, previous, toast],
   );
 
   const searchMode = query !== "";
@@ -276,37 +236,6 @@ export default function SecretsPage() {
     else void load(pageToken, ns);
   }, [invalidateIndex, load, ns, pageToken, reloadMissing, searchMode]);
 
-  function onSelectNamespace(next: NamespaceSelection) {
-    appliedScope.current = seedScope(next, query);
-    setNs(next);
-    replaceQuery({ env: next.env, app: next.app });
-  }
-  // Called from the input's own handler, never an effect: the URL may only be
-  // rewritten in response to something the operator did (see lib/url.ts).
-  function commitSearch(next: string) {
-    appliedScope.current = seedScope(ns, next);
-    setQuery(next);
-    // `key_prefix` goes with it: the seeding effect falls back to that legacy
-    // key, so leaving it behind would refill the box the moment it is cleared.
-    void replaceQuery({ q: next, key_prefix: "" });
-  }
-  function onSearchChange(value: string) {
-    setSearchInput(value);
-    if (searchTimer.current) clearTimeout(searchTimer.current);
-    searchTimer.current = setTimeout(() => {
-      searchTimer.current = null;
-      commitSearch(value.trim());
-    }, SEARCH_DEBOUNCE_MS);
-  }
-  function clearSearch() {
-    if (searchTimer.current) {
-      clearTimeout(searchTimer.current);
-      searchTimer.current = null;
-    }
-    setSearchInput("");
-    commitSearch("");
-  }
-
   const newSecretLink = hasNs ? links.newSecret(ns) : links.newSecret();
   const secretEnvironments = useMemo(
     () =>
@@ -325,22 +254,13 @@ export default function SecretsPage() {
     setSecretSeed({ environment: ns.env, key: "" });
   }
 
-  // A deep link's env/app land one frame after mount, so "Choose an
-  // environment" would flash before the list it asked for.
-  const awaitingDeepLink =
-    restoringWorkspace ||
-    (!seeded &&
-      (!queryReady ||
-        !!queryValues.env ||
-        !!queryValues.app ||
-        !!queryValues.q ||
-        !!queryValues.key_prefix));
   // A response has arrived for exactly this namespace/page — or, in search
   // mode, the index has finished loading. Gating on this rather than on
   // `loading` keeps the empty state from flashing before the first request has
   // even started.
   const settled = searchMode ? index.ready : loadedScope === browseScope;
   const busy = searchMode ? index.loading : loading;
+  const failed = searchMode ? !!index.error : settled && browseFailed;
 
   // Rank first, cut to the result limit, and only then order by column: the
   // whole index is never sorted, and with no column chosen `sortRows` copies,
@@ -450,18 +370,23 @@ export default function SecretsPage() {
         <EmptyState icon={<Icon.namespace size={20} />} title="Choose an environment">
           Pick an application and environment above to list its secrets.
         </EmptyState>
-      ) : searchMode && index.error ? (
+      ) : failed ? (
         <EmptyState
           icon={<Icon.secret size={20} />}
-          title="Search failed"
+          title={searchMode ? "Search failed" : "Could not load secrets"}
           actions={
-            <Button variant="outline" onClick={() => invalidateIndex()}>
+            <Button
+              variant="outline"
+              onClick={() => (searchMode ? invalidateIndex() : void load(pageToken, ns))}
+            >
               <RefreshCw size={15} aria-hidden />
               Retry
             </Button>
           }
         >
-          This namespace could not be loaded, so there is nothing to search yet.
+          {searchMode
+            ? "This namespace could not be loaded, so there is nothing to search yet."
+            : "Retry to load this page again."}
         </EmptyState>
       ) : !settled || busy ? (
         <TableSkeleton
@@ -581,7 +506,8 @@ export default function SecretsPage() {
           showReset={paging.hasPrevious}
           page={paging.page}
           count={secrets.length}
-          loading={!settled}
+          loading={!settled || busy}
+          failed={failed}
           noun="secrets"
         />
       )}

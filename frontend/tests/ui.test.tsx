@@ -128,6 +128,7 @@ describe("Pagination", () => {
   it("withholds End of results and the count while loading", () => {
     render(<Pagination hasNext={false} onNext={() => undefined} page={3} loading count={4} />);
     expect(screen.queryByText("End of results")).toBeNull();
+    expect(screen.queryByText("4 results")).toBeNull();
     expect(screen.getByRole("status")).toHaveTextContent("Loading…");
     expect(screen.getByText("Page 3")).toBeVisible();
   });

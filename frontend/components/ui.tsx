@@ -550,6 +550,7 @@ export function Pagination({
   page,
   count,
   loading = false,
+  failed = false,
   noun = "results",
 }: {
   onNext: () => void;
@@ -565,16 +566,20 @@ export function Pagination({
   /** True while the page is being fetched: "End of results" is withheld and
    *  the status line reads "Loading…" instead of a stale count. */
   loading?: boolean;
+  /** A failed page still supports backward navigation, but has no count or known end. */
+  failed?: boolean;
   /** Plural noun for `count` ("events"). */
   noun?: string;
 }) {
   const hasCount = typeof count === "number";
   const showSummary = hasCount && count > 0;
   if (!hasNext && !hasPrevious && !showReset && !showSummary) return null;
-  const summary = hasCount ? `${count} ${countNoun(count, noun)}` : null;
-  const status = loading
-    ? "Loading…"
-    : [summary, typeof page === "number" ? `page ${page}` : null].filter(Boolean).join(", ");
+  const summary = hasCount && !loading && !failed ? `${count} ${countNoun(count, noun)}` : null;
+  const status = failed
+    ? "Loading failed"
+    : loading
+      ? "Loading…"
+      : [summary, typeof page === "number" ? `page ${page}` : null].filter(Boolean).join(", ");
   return (
     <div className="pagination">
       {showReset && onReset ? (
@@ -610,7 +615,7 @@ export function Pagination({
           Next page
           <ArrowRight size={15} aria-hidden />
         </Button>
-      ) : loading ? null : (
+      ) : loading || failed ? null : (
         <span className="text-sm faint">End of results</span>
       )}
     </div>

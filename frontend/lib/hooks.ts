@@ -25,11 +25,9 @@ export function useQueryParams<K extends string>(
   const router = useRouter();
   const ready = router.isReady;
   const query = router.query;
-  // `keys` and `router.query` are fresh objects on every render, so the memo
-  // keys on a string that encodes both. "\u0000" cannot appear in a URL.
-  const signature = keys
-    .map((key) => `${key}=${(ready && first(query[key])) ?? ""}`)
-    .join("\u0000");
+  // Preserve the distinction between an absent key and an explicit empty
+  // string (e.g. ?q= suppresses the legacy key_prefix fallback).
+  const signature = JSON.stringify(keys.map((key) => [key, ready ? first(query[key]) : null]));
   // biome-ignore lint/correctness/useExhaustiveDependencies: `signature` encodes `keys`, `ready` and the relevant slice of `query`.
   const values = useMemo(() => {
     const next = {} as Record<K, string | null>;

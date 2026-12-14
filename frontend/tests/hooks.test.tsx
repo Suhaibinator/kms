@@ -100,6 +100,18 @@ describe("useQueryParams", () => {
     expect(result.current.values).toEqual({ env: "dev", app: "billing", key: null });
   });
 
+  it("distinguishes an empty query value from a missing one during navigation", () => {
+    mocks.query = { key_prefix: "old" };
+    const { result, rerender } = renderHook(() => useQueryParams(["q", "key_prefix"]));
+    expect(result.current.values.q).toBeNull();
+    mocks.query = { q: "", key_prefix: "old" };
+    rerender();
+    expect(result.current.values.q).toBe("");
+    mocks.query = { key_prefix: "old" };
+    rerender();
+    expect(result.current.values.q).toBeNull();
+  });
+
   it("reports null values until the router is ready", () => {
     mocks.isReady = false;
     mocks.query = { env: "prod" };
