@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	kmsv1 "github.com/Suhaibinator/kms/gen/kmsv1"
 	"google.golang.org/grpc"
@@ -565,12 +567,43 @@ func TestReleaseActivatePreviewsTheDiffAndRequiresConfirmation(t *testing.T) {
 		if len(calls) != 1 || calls[0].GetVersion() != 3 || calls[0].GetName() != "runtime" || calls[0].SchemaVersion == nil || calls[0].GetSchemaVersion() != 0 {
 			t.Fatalf("activations = %+v", calls)
 		}
+		if calls[0].ExpectedCurrentVersion == nil || calls[0].GetExpectedCurrentVersion() != 2 {
+			t.Fatalf("activation must guard the previewed version: %v", calls[0])
+		}
 		if !strings.Contains(c.stdout(), "Active prod/app/runtime schema 0 version 3 (previous 2, revision 42, changed=true)") {
 			t.Fatalf("stdout = %q", c.stdout())
 		}
 		if !strings.Contains(c.stderr(), "Activating runtime schema 0 version 3 in prod/app over the active version 2:") {
 			t.Fatalf("the preview must be printed even with --yes:\n%s", c.stderr())
 		}
+	})
+
+	t.Run("explicit guard is preserved", func(t *testing.T) {
+		stub := newStub()
+		stub.activateErr = status.Error(codes.Aborted, "active release changed")
+		code, c := runRelease(t, stub, "activate", "prod/app", "runtime", "3", "--schema-version", "0", "--expected-current-version", "1", "--insecure", "--yes")
+		if code != exitConflict {
+			t.Fatalf("exit=%d stderr=%s", code, c.stderr())
+		}
+		if calls := stub.activations(); len(calls) != 1 || calls[0].GetExpectedCurrentVersion() != 1 {
+			t.Fatalf("caller guard was overwritten: %v", calls)
+		}
+	})
+
+	t.Run("time reviewing the diff does not consume the activation deadline", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			stub := newStub()
+			c := newTestCLI()
+			c.dialOverride = startStubGRPC(t, func(s *grpc.Server) { kmsv1.RegisterConfigurationReleaseServiceServer(s, stub) })
+			c.isTTY = func() bool {
+				time.Sleep(time.Minute)
+				return true
+			}
+			c.Stdin = releaseStdinFile(t, "yes\n")
+			if code := c.Run([]string{"release", "activate", "prod/app", "runtime", "3", "--schema-version", "0", "--insecure"}); code != exitOK {
+				t.Fatalf("exit=%d stderr=%s", code, c.stderr())
+			}
+		})
 	})
 
 	t.Run("--quiet never suppresses the preview", func(t *testing.T) {
@@ -631,6 +664,9 @@ func TestReleaseActivatePreviewsTheDiffAndRequiresConfirmation(t *testing.T) {
 		}
 		if strings.Contains(c.stderr(), "ALIAS") {
 			t.Fatalf("there is nothing to diff against:\n%s", c.stderr())
+		}
+		if calls := stub.activations(); len(calls) != 1 || calls[0].ExpectedCurrentVersion == nil || calls[0].GetExpectedCurrentVersion() != 0 {
+			t.Fatalf("first activation must expect no active release: %v", calls)
 		}
 	})
 
