@@ -67,6 +67,7 @@ const (
 type knownVal struct {
 	value   string
 	present bool
+	version uint64
 	// rev is the stream revision (or reconcile snapshot revision) the value was
 	// last applied at. It fences stale writes: a reconcile read that raced a
 	// newer live event must not regress the key (defect M2).
@@ -421,53 +422,48 @@ func (m *subManager) handleEvent(ev *kmsv1.SubscribeEvent, stream kmsv1.WatchSer
 }
 
 func (m *subManager) applySnapshot(s *kmsv1.Snapshot, rev uint64) {
-	// A snapshot is authoritative for the namespaces this stream subscribed to:
-	// it enumerates every currently-present parameter in those namespaces. We
-	// apply the present values, then treat any previously-known key in a
-	// subscribed namespace that is absent from the snapshot as deleted — a
-	// parameter removed while we were disconnected past the replay window (defect
-	// M3). Keys in other namespaces are never touched.
+	// Use the namespaces sent on this stream. Registrations made after the
+	// request may refer to namespaces that the snapshot does not cover.
+	m.mu.Lock()
+	listed := make(map[namespaceRef]bool, len(m.streamNamespaces))
+	for _, ns := range m.streamNamespaces {
+		listed[ns] = true
+	}
+	knownPaths := m.presentPathsLocked()
+	m.mu.Unlock()
+
 	present := make(map[string]struct{}, len(s.GetParameters()))
 	for _, p := range s.GetParameters() {
 		disp := refFromProto(p.GetRef()).display()
 		present[disp] = struct{}{}
 		m.setValue(disp, p.GetValue(), true, p.GetVersion(), rev, false)
 	}
-	for _, path := range m.absentKnownPaths(present) {
-		m.setValue(path, "", false, 0, rev, false)
-	}
+	m.applyAbsences(knownPaths, present, listed, rev, false)
 }
 
-// absentKnownPaths returns the currently-present known keys in this stream's
-// subscribed namespaces that are missing from present. These were deleted while
-// the snapshot was authoritative.
-func (m *subManager) absentKnownPaths(present map[string]struct{}) []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []string
+func (m *subManager) presentPathsLocked() []string {
+	var paths []string
 	for path, kv := range m.known {
-		if !kv.present {
-			continue
+		if kv.present {
+			paths = append(paths, path)
 		}
-		if _, ok := present[path]; ok {
-			continue
-		}
-		if !m.pathInScopeLocked(path) {
-			continue
-		}
-		out = append(out, path)
 	}
-	return out
+	return paths
 }
 
-// pathInScopeLocked reports whether the display key belongs to a namespace sent
-// on the current stream's Subscribe request. Scoping to the request (rather than
-// the live namespace set) avoids treating a key in a namespace subscribed after
-// the request was sent — and thus legitimately absent from the resulting
-// snapshot — as deleted.
-func (m *subManager) pathInScopeLocked(path string) bool {
-	ns := refOf(path).ns
-	return slices.Contains(m.streamNamespaces, ns)
+// Only a complete namespace listing can establish absence. Invalidate point
+// reads independently so they do not manufacture tombstones or watch events.
+func (m *subManager) applyAbsences(knownPaths []string, present map[string]struct{}, listed map[namespaceRef]bool, rev uint64, reconcile bool) {
+	absent := func(path string) bool {
+		_, found := present[path]
+		return !found && listed[refOf(path).ns]
+	}
+	m.client.cache.invalidateMatching(absent)
+	for _, path := range knownPaths {
+		if absent(path) {
+			m.setValue(path, "", false, 0, rev, reconcile)
+		}
+	}
 }
 
 func (m *subManager) applyChange(c *kmsv1.ParameterChange, rev uint64) {
@@ -516,7 +512,7 @@ func (m *subManager) setValue(path, value string, present bool, version, rev uin
 	var changed bool
 	if present {
 		changed = !had || prev.value != value || !prev.present
-		m.known[path] = knownVal{value: value, present: true, rev: newRev, generation: prev.generation + 1}
+		m.known[path] = knownVal{value: value, present: true, version: version, rev: newRev, generation: prev.generation + 1}
 	} else {
 		changed = had && prev.present
 		// Preserve a revisioned tombstone. Removing the entry would discard the
@@ -532,7 +528,7 @@ func (m *subManager) setValue(path, value string, present bool, version, rev uin
 
 	// A new version with identical text can still move labels. A delete
 	// can also be the first event for a key already read through the cache.
-	if changed || !reconcile {
+	if changed || !reconcile || prev.version != version {
 		m.client.cache.invalidateParam(path)
 	}
 	if !changed {
@@ -611,12 +607,7 @@ func (m *subManager) reconcile() {
 	for _, n := range m.namespaces {
 		nsList = append(nsList, n)
 	}
-	knownPaths := make([]string, 0, len(m.known))
-	for path, kv := range m.known {
-		if kv.present {
-			knownPaths = append(knownPaths, path)
-		}
-	}
+	knownPaths := m.presentPathsLocked()
 	m.mu.Unlock()
 
 	// Capture the snapshot revision before issuing any read. Every value we fetch
@@ -629,22 +620,11 @@ func (m *subManager) reconcile() {
 	defer cancel()
 
 	present := make(map[string]struct{})
-	listed := make(map[string]bool) // namespace string -> fully enumerated
+	listed := make(map[namespaceRef]bool, len(nsList))
 	for _, ns := range nsList {
-		listed[ns.String()] = m.reconcileNamespace(ctx, ns, snapRev, present)
+		listed[ns] = m.reconcileNamespace(ctx, ns, snapRev, present)
 	}
-
-	// Namespace watchers can observe keys without a ParameterValue. Infer
-	// deletions for all previously present keys, only after a complete list.
-	for _, p := range knownPaths {
-		if _, ok := present[p]; ok {
-			continue
-		}
-		if !listed[refOf(p).ns.String()] {
-			continue
-		}
-		m.setValue(p, "", false, 0, snapRev, true)
-	}
+	m.applyAbsences(knownPaths, present, listed, snapRev, true)
 }
 
 // reconcileNamespace lists every parameter in ns (empty key prefix) and applies

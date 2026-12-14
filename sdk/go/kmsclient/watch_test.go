@@ -1143,3 +1143,75 @@ func TestExpandedNamespacesRequireSnapshotBeforeResume(t *testing.T) {
 	expanded.Kill()
 	next(9) // the snapshot now covers both namespaces
 }
+
+func TestReconcileInvalidatesOnlyChangedVersions(t *testing.T) {
+	c, srv := newTestClient(t, Config{CacheTTL: time.Hour})
+	m := c.subs()
+	m.addNamespaceLocked(c.cfgNamespace)
+	srv.SetParameter(testNS, "rate", "42")
+	m.reconcile()
+	if _, err := c.GetParameter(t.Context(), "rate", WithLabel("previous")); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	m.watchers = []*watcher{{ns: c.cfgNamespace, fn: func(Event) { calls.Add(1) }}}
+	m.reconcile()
+	if _, ok := c.cache.getParam("/prod/app/rate", 0, "previous"); !ok {
+		t.Fatal("unchanged poll evicted the cached label")
+	}
+	srv.SetParameter(testNS, "rate", "42") // same text, new version
+	m.reconcile()
+	if _, ok := c.cache.getParam("/prod/app/rate", 0, "previous"); ok {
+		t.Error("missed version change left the cached label intact")
+	}
+	drained := make(chan struct{})
+	c.enqueueCallback("", func() { close(drained) })
+	<-drained
+	if calls.Load() != 0 {
+		t.Fatal("same-value update dispatched a watch event")
+	}
+}
+
+func TestAbsentPointReadsInvalidatedOnlyWithinCompleteScope(t *testing.T) {
+	for _, kind := range []string{"snapshot", "reconcile", "partial"} {
+		t.Run(kind, func(t *testing.T) {
+			c, srv := newTestClient(t, Config{CacheTTL: time.Hour})
+			m := c.subs()
+			m.addNamespaceLocked(c.cfgNamespace)
+			m.streamNamespaces = []namespaceRef{c.cfgNamespace}
+			const other = "/staging/app/cached"
+			for _, path := range []string{"/prod/app/cached", other} {
+				srv.SetParameterPath(path, "old")
+				if _, err := c.GetParameter(t.Context(), path); err != nil {
+					t.Fatal(err)
+				}
+				srv.RemoveParameterPath(path)
+			}
+			srv.SetParameter(testNS, "pending", "old")
+			if kind == "partial" {
+				c.params = &cappedPaginationClient{ParameterServiceClient: c.params}
+			}
+			c.params = delayedParameterResponse{c.params, func() {
+				srv.RemoveParameter(testNS, "pending")
+				if kind == "snapshot" {
+					m.applySnapshot(&kmsv1.Snapshot{}, 9)
+				} else {
+					m.reconcile()
+				}
+			}}
+			if _, err := c.GetParameter(t.Context(), "pending"); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{"/prod/app/cached", "/prod/app/pending", other} {
+				want := path == other || kind == "partial"
+				if _, ok := c.cache.getParam(path, 0, ""); ok != want {
+					t.Errorf("cached %s = %v, want %v", path, ok, want)
+				}
+			}
+			if len(m.known) != 0 {
+				t.Error("point reads created watch state")
+			}
+		})
+	}
+}

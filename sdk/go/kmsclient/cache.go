@@ -162,6 +162,30 @@ func (c *cache) invalidateParam(path string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.invalidateParamLocked(path)
+}
+
+// invalidateMatching also covers point reads the watch stream has never
+// observed, including RPCs that have not yet populated the cache.
+func (c *cache) invalidateMatching(matches func(string) bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for path := range c.params {
+		if matches(path) {
+			c.invalidateParamLocked(path)
+		}
+	}
+	for path := range c.pending {
+		if matches(path) {
+			delete(c.pending, path)
+		}
+	}
+}
+
+func (c *cache) invalidateParamLocked(path string) {
 	delete(c.pending, path)
 	if byKey, ok := c.params[path]; ok {
 		c.paramCount -= len(byKey)
