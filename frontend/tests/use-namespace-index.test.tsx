@@ -70,6 +70,73 @@ describe("useNamespaceIndex", () => {
     expect(result.current.ready).toBe(true);
   });
 
+  it("does not let a late page overwrite a different scope restored from cache", async () => {
+    let resolvePage!: (page: IndexPage<string>) => void;
+    const pending = new Promise<IndexPage<string>>((resolve) => {
+      resolvePage = resolve;
+    });
+    const fetchPage = vi
+      .fn<(token: string, signal: AbortSignal) => Promise<IndexPage<string>>>()
+      .mockResolvedValueOnce({ items: ["a"], next: "" })
+      .mockReturnValueOnce(pending);
+    const { result, rerender } = renderHook(
+      (scope: string) => useNamespaceIndex(scope, true, fetchPage),
+      { initialProps: "a" },
+    );
+    await waitFor(() => expect(result.current.ready).toBe(true));
+
+    rerender("b");
+    rerender("a");
+    await act(async () => resolvePage({ items: ["b"], next: "" }));
+
+    expect(result.current).toMatchObject({ rows: ["a"], ready: true });
+    expect(fetchPage.mock.calls[1]?.[1].aborted).toBe(true);
+    expect(fetchPage).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops an outstanding walk when search closes and discards any late pages", async () => {
+    let resolvePage!: (page: IndexPage<string>) => void;
+    const pending = new Promise<IndexPage<string>>((resolve) => {
+      resolvePage = resolve;
+    });
+    const fetchPage = vi
+      .fn<(token: string, signal: AbortSignal) => Promise<IndexPage<string>>>()
+      .mockReturnValueOnce(pending)
+      .mockResolvedValueOnce({ items: ["new"], next: "" });
+    const { result, rerender } = renderHook(
+      (enabled: boolean) => useNamespaceIndex("a", enabled, fetchPage),
+      { initialProps: true },
+    );
+    rerender(false);
+    act(() => result.current.invalidate());
+    await act(async () => resolvePage({ items: ["old"], next: "more" }));
+
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(fetchPage.mock.calls[0]?.[1].aborted).toBe(true);
+    expect(result.current).toMatchObject({ ready: false, rows: [] });
+    rerender(true);
+    await waitFor(() => expect(result.current.rows).toEqual(["new"]));
+    expect(fetchPage.mock.calls[1]?.[0]).toBe("");
+  });
+
+  it("rejects a cursor cycle instead of caching a partial index as complete", async () => {
+    const onError = vi.fn();
+    const fetchPage = vi
+      .fn<(token: string) => Promise<IndexPage<string>>>()
+      .mockResolvedValueOnce({ items: ["a"], next: "p2" })
+      .mockResolvedValueOnce({ items: ["b"], next: "p3" })
+      .mockResolvedValueOnce({ items: ["c"], next: "p2" })
+      .mockResolvedValueOnce({ items: ["fresh"], next: "" });
+    const { result } = renderHook(() => useNamespaceIndex("a", true, fetchPage, onError));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+
+    expect(result.current).toMatchObject({ ready: false, rows: [], error: expect.any(Error) });
+    expect(onError).toHaveBeenCalledTimes(1);
+    act(() => result.current.invalidate());
+    await waitFor(() => expect(result.current.rows).toEqual(["fresh"]));
+    expect(fetchPage.mock.calls[3]?.[0]).toBe("");
+  });
+
   it("refetches from the first page when invalidate() is called", async () => {
     const fetchPage = vi
       .fn<(token: string) => Promise<IndexPage<string>>>()

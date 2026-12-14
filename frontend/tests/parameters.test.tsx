@@ -1,8 +1,8 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import ParameterManager from "@/components/parameters/ParameterManager";
 import { api } from "@/lib/api";
-import { SEARCH_RESULT_LIMIT } from "@/lib/key-search";
+import { SEARCH_DEBOUNCE_MS, SEARCH_RESULT_LIMIT } from "@/lib/key-search";
 import { lastNamespace, rememberNamespace, resetNamespaceMemory } from "@/lib/namespace-memory";
 import type { Namespace, Parameter } from "@/lib/types";
 import { MAX_KEY_LENGTH } from "@/lib/validation";
@@ -73,6 +73,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -399,6 +400,28 @@ describe("parameters page", () => {
 });
 
 describe("parameters list navigation", () => {
+  it("retries a failed browse request on its original page without claiming it is empty", async () => {
+    const list = vi
+      .spyOn(api, "listParameters")
+      .mockResolvedValueOnce({ parameters: [ALPHA], next_page_token: "page-2" })
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ parameters: [BETA], next_page_token: "" });
+    mocks.router.query = { env: NAMESPACE.env, app: NAMESPACE.app };
+    render(<ParametersPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Next page" }));
+    await waitFor(() => expect(mocks.toast.error).toHaveBeenCalled());
+    expect(screen.queryByText("No parameters found")).toBeNull();
+    expect(screen.queryByText(ALPHA.key)).toBeNull();
+    expect(screen.queryByText("End of results")).toBeNull();
+    expect(screen.queryByText("0 parameters")).toBeNull();
+    expect(screen.getByRole("button", { name: "Previous page" })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(BETA.key)).toBeVisible();
+    expect(screen.getByText("Page 2")).toBeVisible();
+    expect(list.mock.calls[2]?.[3]).toBe("page-2");
+  });
+
   it("keeps rows when a search starts and ends", async () => {
     const list = vi
       .spyOn(api, "listParameters")
@@ -611,6 +634,7 @@ it("preserves a newer search draft when an internal URL replacement settles late
   );
   // The next keystroke lands before that replacement makes it back into
   // router.query; the draft must survive it.
+  vi.useFakeTimers();
   fireEvent.change(input, { target: { value: "db/cache" } });
   mocks.router.query = { env: NAMESPACE.env, app: NAMESPACE.app, q: "db" };
   view.rerender(<ParametersPage />);
@@ -620,6 +644,11 @@ it("preserves a newer search draft when an internal URL replacement settles late
   mocks.router.query = { env: NAMESPACE.env, app: NAMESPACE.app, q: "external" };
   view.rerender(<ParametersPage />);
   expect(input).toHaveValue("external");
+  // A timer from before navigation must never reapply the abandoned draft.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS);
+  });
+  expect(mocks.router.replace).toHaveBeenCalledTimes(1);
 });
 
 describe("parameters search", () => {

@@ -41,29 +41,21 @@ import { bulkSummary, runBulk } from "@/lib/bulk";
 import { crumbs } from "@/lib/crumbs";
 import { formatUnixMs, isEmptyJson, labelEntries } from "@/lib/format";
 import { useFocusFirstInvalid } from "@/lib/forms";
-import {
-  useCursorPagination,
-  useFieldErrors,
-  useLatestRequest,
-  useNamespaces,
-  useQueryParams,
-} from "@/lib/hooks";
+import { useCursorPagination, useFieldErrors, useLatestRequest, useNamespaces } from "@/lib/hooks";
 import { canonicalParameterValue } from "@/lib/json-text";
 import {
   buildSearchIndex,
   INDEX_MAX_PAGES,
   INDEX_PAGE_SIZE,
-  SEARCH_DEBOUNCE_MS,
   SEARCH_RESULT_LIMIT,
   searchIndex,
 } from "@/lib/key-search";
 import { links } from "@/lib/links";
-import { useRestoreWorkspace } from "@/lib/navigation-namespace";
 import { isProductionEnvironment } from "@/lib/readiness";
 import type { SortColumn } from "@/lib/sort";
 import type { Parameter } from "@/lib/types";
-import { useQueryReplace } from "@/lib/url";
 import { useNamespaceIndex } from "@/lib/useNamespaceIndex";
+import { useNamespaceSearch } from "@/lib/useNamespaceSearch";
 import { useParameterSchema } from "@/lib/useParameterSchema";
 import {
   firstError,
@@ -91,13 +83,6 @@ function requestScope(selection: NamespaceSelection, token: string): string {
   return JSON.stringify([selection.env, selection.app, token]);
 }
 
-/** What the URL seeding effect compares against. It carries the query so an
- *  internal `?q=` replacement is recognised as this page's own work, and the
- *  namespace so an external navigation still resets the box. */
-function seedScope(selection: NamespaceSelection, query: string): string {
-  return JSON.stringify([selection.env, selection.app, query]);
-}
-
 /** How much of the namespace the index can hold, for the truncation note. */
 const INDEX_MAX_KEYS = (INDEX_PAGE_SIZE * INDEX_MAX_PAGES).toLocaleString("en-US");
 
@@ -123,25 +108,19 @@ export default function ParametersPage() {
   const toast = useToast();
   const { identity } = useAuth();
   const { namespaces, error: nsError } = useNamespaces();
-  const { values: queryValues, ready: queryReady } = useQueryParams([
-    "env",
-    "app",
-    "q",
-    "key_prefix",
-  ]);
-  const replaceQuery = useQueryReplace("/parameters");
-  // A bare arrival resumes the current workspace through the URL; the seeding
-  // effect below then picks it up like any deep link.
-  const restoringWorkspace = useRestoreWorkspace("/parameters");
   const sort = useSort<Parameter>("/parameters", COLUMNS);
 
-  const [ns, setNs] = useState<NamespaceSelection>(NO_NS);
-  // What the box holds right now, and what the ranker has been told about —
-  // the second lands one debounce after the last keystroke.
-  const [searchInput, setSearchInput] = useState("");
-  const [query, setQuery] = useState("");
-  const searchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-
+  const [deleteTarget, setDeleteTarget] = useState<Parameter | null>(null);
+  const {
+    ns,
+    searchInput,
+    query,
+    onSelectNamespace,
+    onSearchChange,
+    clearSearch,
+    awaitingDeepLink,
+  } = useNamespaceSearch("/parameters", () => setDeleteTarget(null));
+  const [browseFailed, setBrowseFailed] = useState(false);
   const [parameterTarget, setParameterTarget] = useState<Parameter | null>(null);
   const [rows, setRows] = useState<Parameter[]>([]);
   const [loading, setLoading] = useState(false);
@@ -150,7 +129,7 @@ export default function ParametersPage() {
 
   // No query here: clearing a search returns to the page you were browsing.
   const paging = useCursorPagination(JSON.stringify([ns.env, ns.app]));
-  const { pageToken, setNextToken } = paging;
+  const { pageToken, setNextToken, previous } = paging;
 
   const [createOpen, setCreateOpen] = useState(false);
   const [createNs, setCreateNs] = useState<NamespaceSelection>(NO_NS);
@@ -172,7 +151,6 @@ export default function ParametersPage() {
     enabled: createOpen && contentType === "json" && !!createNs.env && !!createNs.app,
   });
 
-  const [deleteTarget, setDeleteTarget] = useState<Parameter | null>(null);
   const [deleting, setDeleting] = useState(false);
 
   // Bulk delete is an admin convenience; the console's only role distinction is
@@ -182,36 +160,6 @@ export default function ParametersPage() {
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [bulkDone, setBulkDone] = useState(0);
-
-  // Follow deep links and same-page/history navigation. Query values are stable
-  // until the relevant URL fields change; local drafts do not write from effects.
-  const [seeded, setSeeded] = useState(false);
-  const appliedScope = useRef<string | null>(null);
-  useEffect(() => {
-    if (!queryReady) return;
-    setSeeded(true);
-    const env = queryValues.env ?? "";
-    const app = queryValues.app ?? "";
-    // `key_prefix` is the old filter's parameter: a bookmarked link still
-    // opens, now as a search for the same text.
-    const q = queryValues.q ?? queryValues.key_prefix ?? "";
-    const scope = seedScope({ env, app }, q);
-    // An internal replace can acknowledge an applied search after the user
-    // has started typing the next draft. Only external scope changes reset it.
-    if (appliedScope.current === scope) return;
-    appliedScope.current = scope;
-    setNs((current) => (current.env === env && current.app === app ? current : { env, app }));
-    setSearchInput(q);
-    setQuery(q);
-  }, [queryReady, queryValues]);
-
-  // A pending keystroke must not commit after the page is gone.
-  useEffect(
-    () => () => {
-      if (searchTimer.current) clearTimeout(searchTimer.current);
-    },
-    [],
-  );
 
   useEffect(() => {
     if (nsError) toast.error(nsError, "Failed to load environments");
@@ -255,15 +203,16 @@ export default function ParametersPage() {
     key !== "" || value !== "" || contentType !== "string" || !isEmptyJson(metadataJson);
 
   const load = useCallback(
-    async (token: string, selection: NamespaceSelection): Promise<Parameter[] | null> => {
+    async (token: string, selection: NamespaceSelection) => {
       const run = request.begin();
+      setBrowseFailed(false);
       const scope = requestScope(selection, token);
       if (!selection.env || !selection.app) {
         setRows([]);
         setNextToken("");
         setLoading(false);
         setLoadedScope(scope);
-        return [];
+        return;
       }
       setLoading(true);
       try {
@@ -274,24 +223,26 @@ export default function ParametersPage() {
           token || undefined,
           { signal: run.signal },
         );
-        if (!run.current) return null;
+        if (!run.current) return;
         const loaded = res.parameters ?? [];
         setRows(loaded);
         setNextToken(res.next_page_token ?? "");
         setLoadedScope(scope);
-        return loaded;
+        // The last page can disappear after a deletion or between requests.
+        // An empty trailing page says nothing about the rest of the namespace.
+        if (token && !loaded.length && !res.next_page_token) previous();
       } catch (err) {
-        if (!run.current || isAbortError(err)) return null;
+        if (!run.current || isAbortError(err)) return;
         setRows([]);
         setNextToken("");
         setLoadedScope(scope);
+        setBrowseFailed(true);
         toast.error(err, "Failed to load parameters");
-        return null;
       } finally {
         if (run.current) setLoading(false);
       }
     },
-    [request, setNextToken, toast],
+    [request, setNextToken, previous, toast],
   );
 
   const searchMode = query !== "";
@@ -344,47 +295,11 @@ export default function ParametersPage() {
 
   /** Re-reads whatever the current mode is showing after a write. The other
    *  mode is only marked stale: its rows are refetched when it comes back. */
-  const refresh = useCallback(async (): Promise<Parameter[] | null> => {
+  const refresh = useCallback(async () => {
     invalidateIndex();
-    if (searchMode) {
-      requestedScope.current = null;
-      return null;
-    }
-    return load(pageToken, ns);
+    if (searchMode) requestedScope.current = null;
+    else await load(pageToken, ns);
   }, [invalidateIndex, load, ns, pageToken, searchMode]);
-
-  function onSelectNamespace(next: NamespaceSelection) {
-    appliedScope.current = seedScope(next, query);
-    setNs(next);
-    setDeleteTarget(null);
-    replaceQuery({ env: next.env, app: next.app });
-  }
-  // Called from the input's own handler, never an effect: the URL may only be
-  // rewritten in response to something the operator did (see lib/url.ts).
-  function commitSearch(next: string) {
-    appliedScope.current = seedScope(ns, next);
-    setDeleteTarget(null);
-    setQuery(next);
-    // `key_prefix` goes with it: the seeding effect falls back to that legacy
-    // key, so leaving it behind would refill the box the moment it is cleared.
-    void replaceQuery({ q: next, key_prefix: "" });
-  }
-  function onSearchChange(value: string) {
-    setSearchInput(value);
-    if (searchTimer.current) clearTimeout(searchTimer.current);
-    searchTimer.current = setTimeout(() => {
-      searchTimer.current = null;
-      commitSearch(value.trim());
-    }, SEARCH_DEBOUNCE_MS);
-  }
-  function clearSearch() {
-    if (searchTimer.current) {
-      clearTimeout(searchTimer.current);
-      searchTimer.current = null;
-    }
-    setSearchInput("");
-    commitSearch("");
-  }
 
   function openCreate() {
     setCreateNs(hasNs ? ns : NO_NS);
@@ -456,10 +371,7 @@ export default function ParametersPage() {
       });
       toast.success("Parameter deleted", deleteTarget.key);
       setDeleteTarget(null);
-      // Deleting the last row of page N would otherwise strand the operator on
-      // an empty page with no way forward.
-      const remaining = await refresh();
-      if (remaining !== null && remaining.length === 0 && paging.hasPrevious) paging.previous();
+      await refresh();
     } catch (err) {
       toast.error(err, "Failed to delete parameter");
     } finally {
@@ -467,22 +379,13 @@ export default function ParametersPage() {
     }
   }
 
-  // A deep link's env/app land one frame after mount, so "Choose an
-  // environment" would flash before the list it asked for.
-  const awaitingDeepLink =
-    restoringWorkspace ||
-    (!seeded &&
-      (!queryReady ||
-        !!queryValues.env ||
-        !!queryValues.app ||
-        !!queryValues.q ||
-        !!queryValues.key_prefix));
   // A response has arrived for exactly this namespace/page — or, in search
   // mode, the index has finished loading. Gating on this rather than on
   // `loading` keeps the empty state from flashing before the first request has
   // even started.
   const settled = searchMode ? index.ready : loadedScope === browseScope;
   const busy = searchMode ? index.loading : loading;
+  const failed = searchMode ? !!index.error : settled && browseFailed;
   const keyLength = [...key].length;
 
   // Rank first, cut to the result limit, and only then order by column: the
@@ -529,8 +432,7 @@ export default function ParametersPage() {
       else toast.error(new Error(summary.detail), summary.title);
       setBulkOpen(false);
       selection.clear();
-      const remaining = await refresh();
-      if (remaining !== null && remaining.length === 0 && paging.hasPrevious) paging.previous();
+      await refresh();
     } finally {
       setBulkBusy(false);
     }
@@ -586,18 +488,23 @@ export default function ParametersPage() {
         <EmptyState icon={<Icon.namespace size={20} />} title="Choose an environment">
           Pick an application and environment above to list its parameters.
         </EmptyState>
-      ) : searchMode && index.error ? (
+      ) : failed ? (
         <EmptyState
           icon={<Icon.parameter size={20} />}
-          title="Search failed"
+          title={searchMode ? "Search failed" : "Could not load parameters"}
           actions={
-            <Button variant="outline" onClick={() => invalidateIndex()}>
+            <Button
+              variant="outline"
+              onClick={() => (searchMode ? invalidateIndex() : void load(pageToken, ns))}
+            >
               <RefreshCw size={15} aria-hidden />
               Retry
             </Button>
           }
         >
-          This namespace could not be loaded, so there is nothing to search yet.
+          {searchMode
+            ? "This namespace could not be loaded, so there is nothing to search yet."
+            : "Retry to load this page again."}
         </EmptyState>
       ) : !settled || busy ? (
         <TableSkeleton
@@ -759,7 +666,8 @@ export default function ParametersPage() {
           showReset={paging.hasPrevious}
           page={paging.page}
           count={rows.length}
-          loading={!settled}
+          loading={!settled || busy}
+          failed={failed}
           noun="parameters"
         />
       )}

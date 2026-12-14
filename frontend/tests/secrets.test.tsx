@@ -17,6 +17,7 @@ import {
   validateSecretValue,
 } from "@/lib/encoding";
 import { datetimeLocalToUnixMs } from "@/lib/format";
+import { SEARCH_DEBOUNCE_MS } from "@/lib/key-search";
 import { rememberNamespace, resetNamespaceMemory } from "@/lib/namespace-memory";
 import type { ApplicationOverview, Identity, Namespace, SecretMetadata } from "@/lib/types";
 import SecretDetailPage from "@/pages/secrets/detail";
@@ -107,6 +108,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -199,7 +201,7 @@ describe("secret list search", () => {
     fireEvent.change(search, { target: { value: "billing" } });
     await waitFor(() =>
       expect(mocks.router.replace).toHaveBeenLastCalledWith(
-        { pathname: "/secrets", query: { q: "billing" } },
+        { pathname: "/secrets", query: { env: NAMESPACE.env, app: NAMESPACE.app, q: "billing" } },
         undefined,
         { shallow: true, scroll: false },
       ),
@@ -209,7 +211,7 @@ describe("secret list search", () => {
     fireEvent.change(search, { target: { value: "" } });
     await waitFor(() =>
       expect(mocks.router.replace).toHaveBeenLastCalledWith(
-        { pathname: "/secrets", query: {} },
+        { pathname: "/secrets", query: { env: NAMESPACE.env, app: NAMESPACE.app } },
         undefined,
         { shallow: true, scroll: false },
       ),
@@ -1466,6 +1468,35 @@ async function generateBindingKey() {
 }
 
 describe("secrets list navigation", () => {
+  it("returns to the previous page if the last page has disappeared", async () => {
+    const updated = { ...SECRET, key: "remaining" };
+    const list = vi
+      .spyOn(api, "listSecrets")
+      .mockResolvedValueOnce({ secrets: [SECRET], next_page_token: "page-2" })
+      .mockResolvedValueOnce({ secrets: [], next_page_token: "" })
+      .mockResolvedValueOnce({ secrets: [updated], next_page_token: "" });
+    mocks.router.query = { env: NAMESPACE.env, app: NAMESPACE.app };
+    render(<SecretsPage />);
+    fireEvent.click(await screen.findByRole("button", { name: "Next page" }));
+
+    expect(await screen.findByText(updated.key)).toBeVisible();
+    expect(screen.getByText("Page 1")).toBeVisible();
+    expect(list.mock.calls.map((call) => call[3])).toEqual([undefined, "page-2", undefined]);
+  });
+
+  it("offers retry instead of an empty list when browsing fails", async () => {
+    vi.spyOn(api, "listSecrets")
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce({ secrets: [SECRET], next_page_token: "" });
+    mocks.router.query = { env: NAMESPACE.env, app: NAMESPACE.app };
+    render(<SecretsPage />);
+    await waitFor(() => expect(mocks.toast.error).toHaveBeenCalled());
+    expect(screen.queryByText("No secrets found")).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText(SECRET.key)).toBeVisible();
+  });
+
   it("keeps rows when a search starts and ends", async () => {
     const list = vi
       .spyOn(api, "listSecrets")
@@ -1553,6 +1584,7 @@ it("preserves a newer search draft when an internal URL replacement settles late
   );
   // The next keystroke lands before that replacement makes it back into
   // router.query; the draft must survive it.
+  vi.useFakeTimers();
   fireEvent.change(input, { target: { value: "db/cache" } });
   mocks.router.query = { env: NAMESPACE.env, app: NAMESPACE.app, q: "db" };
   view.rerender(<SecretsPage />);
@@ -1562,6 +1594,11 @@ it("preserves a newer search draft when an internal URL replacement settles late
   mocks.router.query = { env: NAMESPACE.env, app: NAMESPACE.app, q: "external" };
   view.rerender(<SecretsPage />);
   expect(input).toHaveValue("external");
+  // A timer from before navigation must never reapply the abandoned draft.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS);
+  });
+  expect(mocks.router.replace).toHaveBeenCalledTimes(1);
 });
 
 describe("secrets search", () => {
