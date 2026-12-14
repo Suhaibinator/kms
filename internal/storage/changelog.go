@@ -1,9 +1,11 @@
 package storage
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"math"
+	"slices"
 	"strings"
 	"time"
 
@@ -98,23 +100,13 @@ func (s *SQLStore) PruneChangeLog(ctx context.Context, keepDuration time.Duratio
 	return int(deleted), nil
 }
 
-// snapshotNamespaceIDs resolves the given namespaces to their row IDs in one
-// query. Namespaces that do not exist contribute nothing. matchNone is true when
-// no namespace resolves to a row, so the caller can skip the join entirely while
-// still returning the current revision.
-func snapshotNamespaceIDs(tx *gorm.DB, namespaces []domain.NamespaceRef) (ids []int64, matchNone bool, err error) {
-	if len(namespaces) == 0 {
-		return nil, true, nil
-	}
+// snapshotNamespaceIDs resolves one batch of distinct namespaces. Missing
+// namespaces are skipped unless the caller pinned an exact namespace row.
+func snapshotNamespaceIDs(tx *gorm.DB, namespaces []domain.NamespaceRef) ([]int64, error) {
 	var where []string
 	var whereArgs []any
-	seen := map[domain.NamespaceRef]bool{}
 	expected := map[domain.NamespaceRef]int64{}
 	for _, ns := range namespaces {
-		if seen[ns] {
-			continue
-		}
-		seen[ns] = true
 		if id, ok := ExpectedNamespaceIncarnation(tx.Statement.Context, ns); ok {
 			where = append(where, "(env = ? AND app = ? AND id = ?)")
 			whereArgs = append(whereArgs, ns.Env, ns.App, id)
@@ -126,15 +118,9 @@ func snapshotNamespaceIDs(tx *gorm.DB, namespaces []domain.NamespaceRef) (ids []
 	}
 	var nsRows []namespaceModel
 	if err := tx.Select("id", "env", "app").Where(strings.Join(where, " OR "), whereArgs...).Find(&nsRows).Error; err != nil {
-		return nil, false, err
+		return nil, err
 	}
-	if len(nsRows) == 0 {
-		if len(expected) != 0 {
-			return nil, false, domain.Errorf(domain.ErrAborted, "subscribed namespace changed during request; retry")
-		}
-		return nil, true, nil
-	}
-	ids = make([]int64, len(nsRows))
+	ids := make([]int64, len(nsRows))
 	found := make(map[domain.NamespaceRef]int64, len(nsRows))
 	for i, m := range nsRows {
 		ids[i] = m.ID
@@ -142,26 +128,10 @@ func snapshotNamespaceIDs(tx *gorm.DB, namespaces []domain.NamespaceRef) (ids []
 	}
 	for ns, id := range expected {
 		if found[ns] != id {
-			return nil, false, domain.Errorf(domain.ErrAborted, "subscribed namespace changed during request; retry")
+			return nil, domain.Errorf(domain.ErrAborted, "subscribed namespace changed during request; retry")
 		}
 	}
-	return ids, false, nil
-}
-
-// snapshotRow is the flattened result of the set-based snapshot join: one row
-// per matching parameter resolved at its "current" label, joined to that
-// label's version and its namespace.
-type snapshotRow struct {
-	ID          int64
-	Env         string
-	App         string
-	Key         string
-	Value       string
-	ContentType string
-	Version     int64
-	Metadata    string
-	CreatedBy   string
-	CreatedAt   string
+	return ids, nil
 }
 
 // SnapshotParameters returns, in one consistent read transaction, the current
@@ -172,10 +142,18 @@ type snapshotRow struct {
 // The store DSN normally requests BEGIN IMMEDIATE for writes, but ReadOnly below
 // makes the SQLite driver use a deferred read transaction. That preserves one
 // consistent revision/data snapshot without reserving the global writer lock
-// during reconnect storms. The body also uses a fixed, small number of
-// SET-BASED queries (revision + one join + one label fetch) rather than an N+1
-// loop over each matching parameter.
+// during reconnect storms. All namespace and label batches share this snapshot.
 func (s *SQLStore) SnapshotParameters(ctx context.Context, namespaces []domain.NamespaceRef) ([]domain.Parameter, uint64, error) {
+	// Keep each OR expression below SQLite's expression-depth limit, even
+	// with three predicates per namespace. Sorting before batching preserves
+	// (env, app, key) order and keeps duplicate names in one batch.
+	const namespaceBatchSize = 256
+	namespaces = slices.Clone(namespaces)
+	slices.SortFunc(namespaces, func(a, b domain.NamespaceRef) int {
+		return cmp.Or(cmp.Compare(a.Env, b.Env), cmp.Compare(a.App, b.App))
+	})
+	namespaces = slices.Compact(namespaces)
+
 	var out []domain.Parameter
 	var revision uint64
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -185,68 +163,23 @@ func (s *SQLStore) SnapshotParameters(ctx context.Context, namespaces []domain.N
 		}
 		revision = rev
 
-		nsIDs, matchNone, err := snapshotNamespaceIDs(tx, namespaces)
-		if err != nil {
-			return err
-		}
-		if matchNone {
-			return nil
-		}
-
-		// One join resolves every parameter in the namespaces at its "current"
-		// label and pulls the version row and namespace in a single statement. The
-		// inner joins reproduce the per-parameter contract exactly: a parameter is
-		// dropped when it has no "current" label, or no version row for that
-		// label. Ordering by (env, app, name) gives a stable display order.
-		q := tx.Table("parameters AS p").
-			Select("p.id AS id, n.env AS env, n.app AS app, p.name AS key, "+
-				"pv.value AS value, pv.content_type AS content_type, "+
-				"pv.version_number AS version, pv.metadata_json AS metadata, "+
-				"pv.created_by AS created_by, pv.created_at AS created_at").
-			Joins("JOIN namespaces n ON n.id = p.namespace_id").
-			Joins("JOIN parameter_labels pl ON pl.parameter_id = p.id AND pl.label = ?", domain.LabelCurrent).
-			Joins("JOIN parameter_versions pv ON pv.parameter_id = p.id AND pv.version_number = pl.version_number").
-			Where("p.namespace_id IN ?", nsIDs)
-		var rows []snapshotRow
-		if err := q.Order("n.env ASC, n.app ASC, p.name ASC").Scan(&rows).Error; err != nil {
-			return err
-		}
-		if len(rows) == 0 {
-			return nil
-		}
-
-		// One more query loads every label of exactly the matched parameters, so
-		// the full Labels map is assembled without a per-parameter round trip.
-		ids := make([]int64, len(rows))
-		for i, r := range rows {
-			ids[i] = r.ID
-		}
-		var lbls []parameterLabelModel
-		if err := tx.Where("parameter_id IN ?", ids).Find(&lbls).Error; err != nil {
-			return err
-		}
-		labelsByParam := make(map[int64]map[string]uint64, len(rows))
-		for _, l := range lbls {
-			m := labelsByParam[l.ParameterID]
-			if m == nil {
-				m = make(map[string]uint64)
-				labelsByParam[l.ParameterID] = m
+		for batch := range slices.Chunk(namespaces, namespaceBatchSize) {
+			nsIDs, err := snapshotNamespaceIDs(tx, batch)
+			if err != nil {
+				return err
 			}
-			m[l.Label] = uint64(l.VersionNumber)
-		}
-
-		out = make([]domain.Parameter, 0, len(rows))
-		for _, r := range rows {
-			out = append(out, domain.Parameter{
-				Ref:         domain.Ref{NS: domain.NamespaceRef{Env: r.Env, App: r.App}, Key: r.Key},
-				Value:       r.Value,
-				ContentType: r.ContentType,
-				Version:     uint64(r.Version),
-				Metadata:    r.Metadata,
-				CreatedBy:   r.CreatedBy,
-				CreatedAt:   parseTime(r.CreatedAt),
-				Labels:      labelsByParam[r.ID],
-			})
+			if len(nsIDs) == 0 {
+				continue
+			}
+			var rows []currentParameterRow
+			if err := currentParameterQuery(tx).Where("p.namespace_id IN ?", nsIDs).
+				Order("n.env ASC, n.app ASC, p.name ASC").Scan(&rows).Error; err != nil {
+				return err
+			}
+			out, err = appendCurrentParameters(tx, out, rows)
+			if err != nil {
+				return err
+			}
 		}
 		return nil
 	}, &sql.TxOptions{ReadOnly: true})
