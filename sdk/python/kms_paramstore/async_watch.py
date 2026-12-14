@@ -330,6 +330,7 @@ class AsyncSubscriptionManager:
         snapshot_revision = self._last_revision
         # Do not infer deletions for fields registered while the RPCs run.
         param_keys = _keys_by_namespace(rk for rk, known in self._known.items() if known[1])
+        complete: Set[_NSKey] = set()
         for env, app in tuple(self._namespaces):
             token = ""
             present: Set[_RefKey] = set()
@@ -357,15 +358,15 @@ class AsyncSubscriptionManager:
                 failed = True
                 page_failed = True
             if not page_failed:
-                # A complete listing also covers cached and in-flight
-                # point reads that were never tracked in _known.
-                self._client._cache.invalidate_parameters_in_namespaces([(env, app)])
+                complete.add((env, app))
                 for rk in param_keys.get((env, app), ()):
                     if rk not in present:
                         self._apply_parameter(
                             rk, "", False, 0, snapshot_revision,
                             change_type="delete", reconcile=True,
                         )
+        # Cover cached and in-flight reads outside _known in one cache scan.
+        self._client._cache.invalidate_parameters_in_namespaces(complete)
         if failed:
             self._reconciliation = "degraded"
             self._last_reconcile_failure_at = _now_ms()
