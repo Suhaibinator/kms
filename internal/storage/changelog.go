@@ -58,11 +58,15 @@ func (s *SQLStore) ListChangesSince(ctx context.Context, since uint64, limit int
 	return out, nil
 }
 
-// PruneChangeLog deletes entries older than keepDuration AND beyond maxRows most
-// recent — i.e. an entry survives only if it is both within the retention
-// window and among the maxRows newest. Revisions are never reused after
-// pruning. It returns the number of rows deleted.
+// PruneChangeLog applies retention without a dispatch cursor, for offline use.
 func (s *SQLStore) PruneChangeLog(ctx context.Context, keepDuration time.Duration, maxRows int) (int, error) {
+	return s.PruneChangeLogThrough(ctx, keepDuration, maxRows, math.MaxInt64)
+}
+
+// PruneChangeLogThrough deletes dispatched entries that are older than
+// keepDuration or outside the newest maxRows. Both limits are computed over
+// the whole log, but neither may delete a revision above through.
+func (s *SQLStore) PruneChangeLogThrough(ctx context.Context, keepDuration time.Duration, maxRows int, through uint64) (int, error) {
 	var deleted int64
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		// keepThreshold: the smallest revision retained by the maxRows policy.
@@ -85,7 +89,8 @@ func (s *SQLStore) PruneChangeLog(ctx context.Context, keepDuration time.Duratio
 			// Fewer than maxRows rows: keepThreshold stays 0 (delete none by count).
 		}
 		cutoff := fmtTime(time.Now().Add(-keepDuration))
-		res := tx.Exec("DELETE FROM change_log WHERE created_at < ? OR revision < ?", cutoff, keepThreshold)
+		res := tx.Exec("DELETE FROM change_log WHERE revision <= ? AND (created_at < ? OR revision < ?)",
+			through, cutoff, keepThreshold)
 		if res.Error != nil {
 			return res.Error
 		}

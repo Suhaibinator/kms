@@ -132,7 +132,7 @@ func (f *fakeStore) SnapshotParameters(ctx context.Context, namespaces []domain.
 	return out, rev, nil
 }
 
-func (f *fakeStore) PruneChangeLog(ctx context.Context, keepDuration time.Duration, maxRows int) (int, error) {
+func (f *fakeStore) PruneChangeLogThrough(ctx context.Context, keepDuration time.Duration, maxRows int, through uint64) (int, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pruneCalls++

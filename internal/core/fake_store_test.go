@@ -1205,7 +1205,9 @@ func (f *fakeStore) OldestRetainedRevision(context.Context) (uint64, error) { re
 func (f *fakeStore) ListChangesSince(context.Context, uint64, int) ([]domain.ChangeLogEntry, error) {
 	return nil, nil
 }
-func (f *fakeStore) PruneChangeLog(context.Context, time.Duration, int) (int, error) { return 0, nil }
+func (f *fakeStore) PruneChangeLogThrough(context.Context, time.Duration, int, uint64) (int, error) {
+	return 0, nil
+}
 func (f *fakeStore) SnapshotParameters(context.Context, []domain.NamespaceRef) ([]domain.Parameter, uint64, error) {
 	return nil, f.revision, nil
 }
