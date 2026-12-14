@@ -485,7 +485,7 @@ export default function SecretManager({
           {/* The loaded chrome, inert: the dialog must not gain a toolbar or
               change height when the data arrives. Hidden from the accessibility
               tree because none of these placeholders can be operated. */}
-          <Tabs defaultValue="overview">
+          <Tabs value="overview">
             <SectionHeader
               aria-hidden
               className="secret-workspace-toolbar"
