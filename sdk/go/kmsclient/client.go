@@ -237,13 +237,15 @@ func defaultClientName() string {
 // to call multiple times.
 func (c *Client) Close() error {
 	c.closeOnce.Do(func() {
+		// Cancel outstanding reconciliation RPCs and prevent new subscriptions
+		// before looking up the lazily created manager.
+		c.rootCancel()
 		c.subMu.Lock()
 		sub := c.sub
 		c.subMu.Unlock()
 		if sub != nil {
-			sub.stop()
+			sub.wait()
 		}
-		c.rootCancel()
 		close(c.closed)
 		c.closeErr = c.cc.Close()
 	})
@@ -266,11 +268,7 @@ func (c *Client) logf(format string, args ...any) {
 // callCtx derives a per-RPC context: it applies the default timeout (unless the
 // caller already set an earlier deadline) and attaches identity metadata.
 func (c *Client) callCtx(ctx context.Context) (context.Context, context.CancelFunc) {
-	ctx = c.withAuth(ctx)
-	if _, ok := ctx.Deadline(); ok {
-		return ctx, func() {}
-	}
-	return context.WithTimeout(ctx, c.timeout)
+	return context.WithTimeout(c.withAuth(ctx), c.timeout)
 }
 
 // withAuth attaches standard identity metadata to an outgoing context. Using

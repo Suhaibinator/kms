@@ -415,8 +415,8 @@ func TestNewClientTransportControls(t *testing.T) {
 	}
 }
 
-// TestConcurrentCloseAndSubscribe proves the L5 fix: Close and the first subs()
-// no longer race on the c.sub field. Run under -race to detect a regression.
+// Race the first actual registration against Close, including the worker
+// WaitGroup.Add and the lazy creation of the manager.
 func TestConcurrentCloseAndSubscribe(t *testing.T) {
 	for range 30 {
 		c, _ := newTestClient(t, Config{})
@@ -424,12 +424,72 @@ func TestConcurrentCloseAndSubscribe(t *testing.T) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_ = c.subs() // writes c.sub under subMu
+			stop, err := c.Watch(t.Context(), func(Event) {})
+			if err == nil {
+				stop()
+			} else if !errors.Is(err, context.Canceled) {
+				t.Errorf("Watch: %v", err)
+			}
 		}()
 		go func() {
 			defer wg.Done()
-			_ = c.Close() // reads c.sub under subMu
+			_ = c.Close()
 		}()
 		wg.Wait()
+	}
+}
+
+func TestCallContextUsesEarlierDeadline(t *testing.T) {
+	c, _ := newTestClient(t, Config{Timeout: time.Minute})
+	short, cancelShort := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancelShort()
+	long, cancelLong := context.WithTimeout(t.Context(), time.Hour)
+	defer cancelLong()
+
+	for _, parent := range []context.Context{short, long, t.Context()} {
+		before := time.Now().Add(c.timeout)
+		ctx, cancel := c.callCtx(parent)
+		after := time.Now().Add(c.timeout)
+		got, ok := ctx.Deadline()
+		cancel()
+		if deadline, hasDeadline := parent.Deadline(); hasDeadline && deadline.Before(before) {
+			before, after = deadline, deadline
+		}
+		if !ok || got.Before(before) || got.After(after) {
+			t.Errorf("RPC deadline %v, want between %v and %v", got, before, after)
+		}
+	}
+}
+
+func TestWatchAfterCloseDoesNotStartSubscriptions(t *testing.T) {
+	c, _ := newTestClient(t, Config{})
+	if err := c.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if stop, err := c.Watch(t.Context(), func(Event) {}); err == nil {
+		stop()
+		t.Fatal("Watch succeeded on a closed client")
+	}
+	m := c.subs()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.started || len(m.watchers) != 0 {
+		t.Fatalf("registered after close: started=%v, watchers=%d", m.started, len(m.watchers))
+	}
+}
+
+// The initial read can finish just as the client closes. Its result must
+// not start new background work after Close has returned.
+func TestLiveInitOverlappingClose(t *testing.T) {
+	c, srv := newTestClient(t, Config{})
+	srv.SetParameter(testNS, "rate", "42")
+	c.params = delayedParameterResponse{c.params, func() {
+		if err := c.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	p := ParameterValue{Key: "rate"}
+	if err := p.Init(c); err == nil || p.Initialized() {
+		t.Fatalf("live Init completed after Close: err=%v, initialized=%v", err, p.Initialized())
 	}
 }

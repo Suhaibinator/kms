@@ -1092,3 +1092,54 @@ func TestLateReadCannotRepopulateInvalidatedCache(t *testing.T) {
 		})
 	}
 }
+
+func TestExpandedNamespacesRequireSnapshotBeforeResume(t *testing.T) {
+	c, srv := newTestClient(t, Config{})
+	stop, err := c.Watch(t.Context(), func(Event) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	first, err := srv.WaitForSubscribe(waitTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.SendHeartbeat(9)
+	if ack, err := first.WaitAck(waitTimeout); err != nil || ack != 9 {
+		t.Fatalf("initial acknowledgement = %d, %v", ack, err)
+	}
+
+	const extra = "staging/billing"
+	events := make(chan Event, 2)
+	stopExtra, err := c.WatchNamespace(t.Context(), extra, func(ev Event) { events <- ev })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopExtra()
+	next := func(wantRev uint64) *kmsclienttest.Subscription {
+		t.Helper()
+		sub, err := srv.WaitForSubscribe(waitTimeout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sub.HasNamespace(testNS) || !sub.HasNamespace(extra) || sub.LastSeenRevision != wantRev {
+			t.Fatalf("subscription = %v at %d, want both namespaces at %d", sub.NamespaceStrings(), sub.LastSeenRevision, wantRev)
+		}
+		return sub
+	}
+
+	next(0).Kill() // disconnected before the expanded snapshot arrived
+	expanded := next(0)
+	// No new commits. Replaying after revision 9 would omit this existing key.
+	expanded.PushSnapshot(9, kmsclienttest.Param(extra, "rate", "42", 2))
+	select {
+	case ev := <-events:
+		if ev.Type != EventPut || ev.Namespace != extra || ev.Key != "rate" || ev.Value != "42" {
+			t.Fatalf("snapshot event = %+v", ev)
+		}
+	case <-time.After(waitTimeout):
+		t.Fatal("missing existing parameter in expanded namespace")
+	}
+	expanded.Kill()
+	next(9) // the snapshot now covers both namespaces
+}
