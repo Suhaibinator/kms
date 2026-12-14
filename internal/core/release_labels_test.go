@@ -62,7 +62,7 @@ type diffLabelStore struct {
 func (s *diffLabelStore) GetActiveConfigurationRelease(ctx context.Context, track domain.ReleaseTrack) (domain.ActiveConfigurationRelease, error) {
 	active, err := s.SQLStore.GetActiveConfigurationRelease(ctx, track)
 	if err == nil && !s.rolledBack {
-		_, _, err = s.SQLStore.ActivateConfigurationRelease(ctx, track, active.PreviousVersion, &active.Release.Version)
+		_, _, err = s.ActivateConfigurationRelease(ctx, track, active.PreviousVersion, &active.Release.Version)
 		s.rolledBack = true
 	}
 	return active, err
