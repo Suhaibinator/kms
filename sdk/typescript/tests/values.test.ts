@@ -331,6 +331,30 @@ describe("ParameterValue", () => {
     expect(client.disposalCount).toBe(1);
   });
 
+  it("shares registration failures with callers joining after the initial read", async () => {
+    let rejectRegistration!: (error: Error) => void;
+    const pending = new Promise<never>((_, reject) => {
+      rejectRegistration = reject;
+    });
+    const resolver: ValueResolver = {
+      getParameter: async () => "initial",
+      getSecret: async () => new Secret("unused"),
+      subscribeParameter: vi.fn(() => pending),
+    };
+    const value = new ParameterValue("rate");
+    const first = value.init(resolver);
+    await vi.waitFor(() => expect(resolver.subscribeParameter).toHaveBeenCalledOnce());
+    const second = value.init(resolver);
+    rejectRegistration(new KmsError("unavailable", "registration failed"));
+
+    const results = await Promise.allSettled([first, second]);
+    expect(results.map((result) => result.status)).toEqual(["rejected", "rejected"]);
+    expect(resolver.subscribeParameter).toHaveBeenCalledOnce();
+    expect(value.initialized).toBe(false);
+    await value.init({ ...resolver, subscribeParameter: () => undefined });
+    expect(value.get()).toBe("initial");
+  });
+
   it("releases a subscription whose registration finishes after disposal starts", async () => {
     let finishRef: ((ref: ResourceRef) => void) | undefined;
     const refPending = new Promise<ResourceRef>((resolve) => {

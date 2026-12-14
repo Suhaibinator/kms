@@ -92,7 +92,10 @@ interface WatchHost {
   _rootSignal(): AbortSignal;
   _cache(): {
     invalidateParam(path: string): void;
-    invalidateParametersInNamespaces(namespaces: Iterable<NamespaceRef>): void;
+    invalidateParametersInNamespaces(
+      namespaces: Iterable<NamespaceRef>,
+      exceptPaths?: ReadonlySet<string>,
+    ): void;
     invalidateSecret(path: string): void;
     invalidateSecretsInNamespaces(namespaces: Iterable<NamespaceRef>): void;
   };
@@ -116,6 +119,7 @@ export interface SubscriptionManagerOptions {
 interface KnownValue {
   readonly value: string;
   readonly present: boolean;
+  readonly version?: bigint;
   readonly revision: bigint;
 }
 
@@ -530,12 +534,7 @@ export class SubscriptionManager {
     const ref = wireChangeRef(change.ref);
     if (!ref) return;
     if (change.changeType === "delete") {
-      const path = displayPath(ref);
-      // A normal point read can populate the cache without registering this
-      // path in #known. Every explicit tombstone still invalidates that cache,
-      // while #setValue preserves value-change-only watch delivery parity.
-      this.#host._cache().invalidateParam(path);
-      this.#setValue(path, "", false, change.version, revision, false);
+      this.#setValue(displayPath(ref), "", false, change.version, revision, false);
     } else {
       this.#setValue(displayPath(ref), change.value, true, change.version, revision, false);
     }
@@ -577,16 +576,23 @@ export class SubscriptionManager {
     const changed = present
       ? !previous?.present || previous.value !== value
       : Boolean(previous?.present);
-    this.#known.set(path, { value: present ? value : "", present, revision: nextRevision });
+    this.#known.set(path, {
+      value: present ? value : "",
+      present,
+      version,
+      revision: nextRevision,
+    });
+    // Same-value puts can move the previous label. A live tombstone can
+    // also invalidate a point read for a path we have never observed.
+    if (!reconcile || changed || previous?.version !== version) {
+      this.#host._cache().invalidateParam(path);
+    }
     if (!changed) {
-      // An unknown live tombstone still advances the global revision and
-      // invalidates the ordinary read cache in #applyChange, but it must not
-      // create permanent per-path history or invent a value-change callback.
+      // Avoid permanent per-path history for unobserved tombstones.
       if (!present && !this.#parameterHandlers.has(path)) this.#known.delete(path);
       return;
     }
 
-    this.#host._cache().invalidateParam(path);
     for (const handler of this.#parameterHandlers.get(path) ?? []) handler(value, present);
     const ref = refOf(path);
     if (!ref) return;
@@ -638,16 +644,14 @@ export class SubscriptionManager {
         await this.#waitForNamespace();
         continue;
       }
-      const scopeController = this.#scopeController;
-      await this.#sleep(
-        this.#reconcileIntervalMs,
-        AbortSignal.any([this.#controller.signal, scopeController.signal]),
-      ).catch(() => undefined);
-      if (this.#controller.signal.aborted) return;
-      if (scopeController.signal.aborted) continue;
+      const signal = AbortSignal.any([this.#controller.signal, this.#scopeController.signal]);
+      await this.#sleep(this.#reconcileIntervalMs, signal).catch(() => undefined);
+      if (signal.aborted) continue;
       this.#lastReconcileAttemptAtUnixMs = Date.now();
       try {
-        if (await this.#reconcile()) {
+        const complete = await this.#reconcile(signal);
+        if (signal.aborted) continue;
+        if (complete) {
           this.#reconciliation = "healthy";
           this.#lastReconcileSuccessAtUnixMs = Date.now();
         } else {
@@ -655,6 +659,7 @@ export class SubscriptionManager {
           this.#lastReconcileFailureAtUnixMs = Date.now();
         }
       } catch (error) {
+        if (signal.aborted) continue;
         this.#reconciliation = "degraded";
         this.#lastReconcileFailureAtUnixMs = Date.now();
         this.#host.logger.warn(`KMS reconciliation failed: ${safeError(error)}`);
@@ -662,8 +667,7 @@ export class SubscriptionManager {
     }
   }
 
-  async #reconcile(): Promise<boolean> {
-    const namespaceGeneration = this.#namespaceGeneration;
+  async #reconcile(signal: AbortSignal): Promise<boolean> {
     const namespaces = [...this.#namespaces.values()];
     // Capture every previously-present path, not only declarative
     // ParameterValue registrations. Namespace watchers must also receive a
@@ -672,25 +676,20 @@ export class SubscriptionManager {
     const knownPaths = [...this.#known].filter(([, value]) => value.present).map(([path]) => path);
     const snapshotRevision = this.#lastRevision;
     const present = new Set<string>();
-    const completelyListed = new Set<string>();
+    const completelyListed = new Map<string, NamespaceRef>();
 
     for (const namespace of namespaces) {
-      if (
-        await this.#reconcileNamespace(namespace, snapshotRevision, namespaceGeneration, present)
-      ) {
-        completelyListed.add(namespaceKey(namespace));
+      if (signal.aborted || snapshotRevision !== this.#lastRevision) return false;
+      if (await this.#reconcileNamespace(namespace, snapshotRevision, present, signal)) {
+        completelyListed.set(namespaceKey(namespace), namespace);
       }
     }
-    // The final page guard in #reconcileNamespace cannot protect the gap
-    // between its Promise resolving and this continuation. A remove/re-add of
-    // the same namespace in that gap is an ABA scope change: never apply the
-    // old absence set to state seeded by the new owner.
-    if (
-      namespaceGeneration !== this.#namespaceGeneration ||
-      snapshotRevision !== this.#lastRevision
-    ) {
-      return false;
-    }
+    // Even a remove/re-add of the same namespace aborts the old signal.
+    // Check again after the final await before applying the absence set.
+    if (signal.aborted || snapshotRevision !== this.#lastRevision) return false;
+    // A point read need not appear in #known. A complete listing can still
+    // establish its absence without synthesizing a watch notification.
+    this.#host._cache().invalidateParametersInNamespaces(completelyListed.values(), present);
     for (const path of knownPaths) {
       if (present.has(path)) continue;
       const ref = refOf(path);
@@ -705,7 +704,7 @@ export class SubscriptionManager {
     }
     return (
       completelyListed.size === namespaces.length &&
-      namespaceGeneration === this.#namespaceGeneration &&
+      !signal.aborted &&
       snapshotRevision === this.#lastRevision
     );
   }
@@ -713,8 +712,8 @@ export class SubscriptionManager {
   async #reconcileNamespace(
     namespace: NamespaceRef,
     snapshotRevision: bigint,
-    namespaceGeneration: number,
     present: Set<string>,
+    signal: AbortSignal,
   ): Promise<boolean> {
     let pageToken = "";
     for (let page = 0; page < MAX_RECONCILE_PAGES; page++) {
@@ -723,17 +722,12 @@ export class SubscriptionManager {
         response = await this.#host.listParametersInNamespace(namespace, {
           pageToken,
           pageSize: 0,
-          signal: this.#controller.signal,
+          signal,
         });
       } catch {
         return false;
       }
-      if (
-        namespaceGeneration !== this.#namespaceGeneration ||
-        !this.#namespaces.has(namespaceKey(namespace))
-      ) {
-        return false;
-      }
+      if (signal.aborted || snapshotRevision !== this.#lastRevision) return false;
       for (const parameter of response.items) {
         present.add(parameter.path);
         this.#setValue(
