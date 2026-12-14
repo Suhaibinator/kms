@@ -826,7 +826,7 @@ func (c *CLI) cmdReleaseActivate(args []string) int {
 	var expected optionalUint64
 	var schema optionalUint64
 	fs.Var(&schema, "schema-version", "required release schema track (0 selects the schema-free track)")
-	fs.Var(&expected, "expected-current-version", "CAS guard: expected active `version` (0 means expect no active release)")
+	fs.Var(&expected, "expected-current-version", "CAS guard: expected active `version` (defaults to the previewed version; 0 means expect no active release)")
 	c.setUsage(fs, "release activate ENV/APP NAME VERSION [flags]",
 		"Atomically make a release version the active one.", false)
 	if !c.parseFlags(fs, args) {
@@ -839,26 +839,31 @@ func (c *CLI) cmdReleaseActivate(args []string) int {
 	if !ok {
 		return 2
 	}
-	req := &kmsv1.ActivateReleaseRequest{Namespace: ns, Name: name, Version: version, SchemaVersion: &schema.value}
-	if expected.set {
-		req.ExpectedCurrentVersion = &expected.value
-	}
-
 	conn, err := c.dialConn(cf)
 	if err != nil {
 		return c.failErr("", err)
 	}
 	defer func() { _ = conn.Close() }()
-	ctx, cancel := callContext()
-	defer cancel()
 	client := kmsv1.NewConfigurationReleaseServiceClient(conn)
-	if code := c.previewReleaseActivation(ctx, cf, client, ns, name, schema.value, version); code != exitOK {
+	previewCtx, cancelPreview := callContext()
+	current, code := c.previewReleaseActivation(previewCtx, cf, client, ns, name, schema.value, version)
+	cancelPreview()
+	if code != exitOK {
 		return code
 	}
 	if ok, code := c.confirmYesNo(fmt.Sprintf("activate release %s schema %d version %d in %s", name, schema.value, version, namespaceDisplay(ns))); !ok {
 		return code
 	}
-	resp, err := client.ActivateRelease(cf.authCtx(ctx), req)
+	// The operator may spend longer reviewing the diff than the RPC timeout.
+	// Guard the previewed version and start a fresh deadline after confirmation.
+	if !expected.set {
+		expected.value = current
+	}
+	ctx, cancel := callContext()
+	defer cancel()
+	resp, err := client.ActivateRelease(cf.authCtx(ctx), &kmsv1.ActivateReleaseRequest{
+		Namespace: ns, Name: name, Version: version, SchemaVersion: &schema.value, ExpectedCurrentVersion: &expected.value,
+	})
 	if err != nil {
 		return c.failReleaseActivation("activate", err)
 	}
@@ -876,28 +881,28 @@ func (c *CLI) cmdReleaseActivate(args []string) int {
 // from the currently active release to the requested one, or a note that the
 // namespace has none yet. This is the thing the operator confirms against, so
 // it goes straight to stderr and --quiet never suppresses it. A namespace with
-// no active release answers NotFound, which is not an error here.
-func (c *CLI) previewReleaseActivation(ctx context.Context, cf *connFlags, client kmsv1.ConfigurationReleaseServiceClient, ns *kmsv1.NamespaceRef, name string, schemaVersion, version uint64) int {
+// no active release answers NotFound, so the expected current version is zero.
+func (c *CLI) previewReleaseActivation(ctx context.Context, cf *connFlags, client kmsv1.ConfigurationReleaseServiceClient, ns *kmsv1.NamespaceRef, name string, schemaVersion, version uint64) (uint64, int) {
 	active, err := client.GetActiveRelease(cf.authCtx(ctx), &kmsv1.GetActiveReleaseRequest{Namespace: ns, Name: name, SchemaVersion: &schemaVersion})
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
 			c.printNoActiveRelease(ns, name, schemaVersion, version)
-			return exitOK
+			return 0, exitOK
 		}
-		return c.failErr("release activate: reading the active release", err)
+		return 0, c.failErr("release activate: reading the active release", err)
 	}
 	if active.GetRelease() == nil {
 		c.printNoActiveRelease(ns, name, schemaVersion, version)
-		return exitOK
+		return 0, exitOK
 	}
 	requested, err := client.GetRelease(cf.authCtx(ctx), &kmsv1.GetReleaseRequest{Namespace: ns, Name: name, Version: version, SchemaVersion: &schemaVersion})
 	if err != nil {
-		return c.failErr(fmt.Sprintf("release activate: reading version %d", version), err)
+		return 0, c.failErr(fmt.Sprintf("release activate: reading version %d", version), err)
 	}
 	_, _ = fmt.Fprintf(c.Stderr, "Activating %s schema %d version %d in %s over the active version %d:\n",
 		name, schemaVersion, version, namespaceDisplay(ns), active.GetRelease().GetVersion())
 	writeReleaseDiff(c.Stderr, computeReleaseDiff(active.GetRelease(), requested.GetRelease()))
-	return exitOK
+	return active.GetRelease().GetVersion(), exitOK
 }
 
 func (c *CLI) printNoActiveRelease(ns *kmsv1.NamespaceRef, name string, schemaVersion, version uint64) {
@@ -946,10 +951,10 @@ func (c *CLI) cmdReleaseRollback(args []string) int {
 		return c.failErr("", err)
 	}
 	defer func() { _ = conn.Close() }()
-	ctx, cancel := callContext()
-	defer cancel()
 	client := kmsv1.NewConfigurationReleaseServiceClient(conn)
-	active, err := client.GetActiveRelease(cf.authCtx(ctx), &kmsv1.GetActiveReleaseRequest{Namespace: ns, Name: name, SchemaVersion: &schema.value})
+	readCtx, cancelRead := callContext()
+	active, err := client.GetActiveRelease(cf.authCtx(readCtx), &kmsv1.GetActiveReleaseRequest{Namespace: ns, Name: name, SchemaVersion: &schema.value})
+	cancelRead()
 	if err != nil {
 		return c.failErr("release rollback: reading active release", err)
 	}
@@ -972,6 +977,8 @@ func (c *CLI) cmdReleaseRollback(args []string) int {
 		return code
 	}
 	expected := active.GetRelease().GetVersion()
+	ctx, cancel := callContext()
+	defer cancel()
 	resp, err := client.ActivateRelease(cf.authCtx(ctx), &kmsv1.ActivateReleaseRequest{
 		Namespace: ns, Name: name, Version: target, ExpectedCurrentVersion: &expected, SchemaVersion: &schema.value,
 	})
@@ -1070,9 +1077,10 @@ func writeEffectiveReleaseSubscribers(w io.Writer, instances []*kmsv1.ReleaseSub
 		rows = append(rows, []string{instance.GetIdentity(), instance.GetClientName(), instance.GetInstanceId(),
 			strconv.FormatUint(instance.GetSchemaVersion(), 10), instance.GetSessionId(), classification,
 			instance.GetReason(), strconv.FormatUint(instance.GetDesiredVersion(), 10),
-			strconv.FormatUint(instance.GetLastAppliedVersion(), 10), strconv.FormatBool(instance.GetConnected())})
+			strconv.FormatUint(instance.GetLastAppliedVersion(), 10), strconv.FormatBool(instance.GetConnected()),
+			planVersionText(instance.GetPinVersion()), strconv.FormatUint(instance.GetPinRevision(), 10)})
 	}
-	writeAlignedTable(w, []string{"IDENTITY", "CLIENT", "INSTANCE", "SCHEMA", "SESSION", "STATUS", "REASON", "DESIRED VERSION", "LAST APPLIED VERSION", "CONNECTED"}, rows)
+	writeAlignedTable(w, []string{"IDENTITY", "CLIENT", "INSTANCE", "SCHEMA", "SESSION", "STATUS", "REASON", "DESIRED VERSION", "LAST APPLIED VERSION", "CONNECTED", "PIN VERSION", "PIN REVISION"}, rows)
 }
 
 func (c *CLI) cmdReleaseSchema(args []string) int {

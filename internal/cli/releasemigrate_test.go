@@ -167,8 +167,11 @@ func TestReleaseMigrateDryRunByDefault(t *testing.T) {
 		t.Fatalf("migrate calls = %d, want exactly one preview", len(calls))
 	}
 	req := calls[0]
-	if req.GetExecute() || req.GetPlanDigest() != "" || req.ExpectedSourceVersion != nil || req.ExpectedSourceActivationRevision != nil {
+	if req.GetExecute() || req.GetPlanDigest() != "" {
 		t.Fatalf("preview request must not carry execute state: %v", req)
+	}
+	if req.GetExpectedSourceVersion() != 12 || req.GetExpectedSourceActivationRevision() != 7 {
+		t.Fatalf("preview must guard the release used to compare artifact values: %v", req)
 	}
 	if req.GetNamespace().GetEnv() != "dev" || req.GetNamespace().GetApp() != "gradethis" || req.GetSourceSchemaVersion() != 1 || req.GetSchemaVersion() != 2 {
 		t.Fatalf("request tracks = %v", req)
@@ -253,12 +256,33 @@ func TestReleaseMigrateUsesRegisteredContractWithoutArtifact(t *testing.T) {
 	if len(verify.calls) != 0 {
 		t.Fatal("nothing to verify without an artifact")
 	}
+	if calls[0].ExpectedSourceVersion != nil || calls[0].ExpectedSourceActivationRevision != nil {
+		t.Fatal("without an artifact comparison there is no source to guard yet")
+	}
 	schemas := migrateTestSchemas()
 	schemas[1].ContractEstablished, schemas[1].Contract = false, nil
 	c = newMigrateCLI(t, migrateStubs{schema: &migrateSchemaStub{schemas: schemas}})
 	code = c.Run([]string{"release", "migrate", "dev/gradethis", "--from-schema", "1", "--insecure", "--token", "t"})
 	if code != exitUsage || !strings.Contains(c.stderr(), "no registered contract") {
 		t.Fatalf("exit = %d, stderr = %s", code, c.stderr())
+	}
+}
+
+func TestReleaseMigrateSourceChangesAfterArtifactComparison(t *testing.T) {
+	// The artifact matched the old source, so the preview would carry the
+	// new source's value without ever comparing it to the artifact.
+	verify := &verifyReleaseStub{response: &kmsv1.VerifyReleaseDefaultsResponse{
+		Name: "runtime", Version: 11, ActivationRevision: 4, SchemaVersion: 1,
+		Entries: []*kmsv1.VerifyEntryVerdict{{Alias: "greeting", Verdict: "match"}, {Alias: "settings", Verdict: "match"}},
+	}}
+	admin := &migrateAdminStub{errs: []error{status.Error(codes.Aborted, "source release changed")}}
+	c := newMigrateCLI(t, migrateStubs{admin: admin, verify: verify})
+	if code := c.Run(migrateArgs(t, "--execute", "--yes")); code != exitConflict || !strings.Contains(c.stderr(), "preview again") {
+		t.Fatalf("exit = %d, stderr = %s", code, c.stderr())
+	}
+	calls := admin.requests()
+	if len(calls) != 1 || calls[0].GetExecute() || calls[0].GetExpectedSourceVersion() != 11 || calls[0].GetExpectedSourceActivationRevision() != 4 {
+		t.Fatalf("expected one preview pinned to the verified source, got %v", calls)
 	}
 }
 
@@ -312,6 +336,7 @@ func TestReleaseMigrateArtifactOverridesFollowVerdicts(t *testing.T) {
 
 	// differs also sends the value.
 	verify = &verifyReleaseStub{response: &kmsv1.VerifyReleaseDefaultsResponse{
+		Name: "runtime", Version: 12, ActivationRevision: 7, SchemaVersion: 1,
 		Entries: []*kmsv1.VerifyEntryVerdict{{Alias: "greeting", Verdict: "differs"}, {Alias: "settings", Verdict: "match"}},
 	}}
 	admin = &migrateAdminStub{responses: []*kmsv1.MigrateApplicationReleaseResponse{migratePreviewResponse()}}
@@ -347,6 +372,7 @@ func TestReleaseMigrateArtifactOverridesFollowVerdicts(t *testing.T) {
 func TestReleaseMigrateRenameAndPin(t *testing.T) {
 	admin := &migrateAdminStub{responses: []*kmsv1.MigrateApplicationReleaseResponse{migratePreviewResponse()}}
 	verify := &verifyReleaseStub{response: &kmsv1.VerifyReleaseDefaultsResponse{
+		Name: "runtime", Version: 12, ActivationRevision: 7, SchemaVersion: 1,
 		Entries: []*kmsv1.VerifyEntryVerdict{{Alias: "message", Verdict: "match"}},
 	}}
 	c := newMigrateCLI(t, migrateStubs{admin: admin, verify: verify})

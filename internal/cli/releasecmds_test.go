@@ -273,7 +273,7 @@ func TestReleaseSubscribersUsesAuthoritativeInstances(t *testing.T) {
 		ProjectionRevision: "snapshot", Summary: &kmsv1.ReleaseSubscriberSummary{Complete: true},
 		Subscribers: []*kmsv1.ReleaseSubscriberState{{InstanceId: "obsolete", State: "rejected"}},
 		Instances: []*kmsv1.ReleaseSubscriberState{
-			{Identity: "client", ClientName: "worker", InstanceId: "same", SessionId: "a", SchemaVersion: 1, State: "received", Classification: "applied", Reason: "desired_applied", LastAppliedVersion: 4},
+			{Identity: "client", ClientName: "worker", InstanceId: "same", SessionId: "a", SchemaVersion: 1, State: "received", Classification: "applied", Reason: "desired_applied", LastAppliedVersion: 4, PinVersion: 4, PinRevision: 42},
 			{Identity: "client", ClientName: "worker", InstanceId: "same", SessionId: "b", SchemaVersion: 2, State: "applied", Classification: "stale", LastAppliedVersion: 3},
 		},
 	}}
@@ -298,6 +298,10 @@ func TestReleaseSubscribersUsesAuthoritativeInstances(t *testing.T) {
 	writeEffectiveReleaseSubscribers(&out, page.Items)
 	if !strings.Contains(out.String(), "STATUS") || !strings.Contains(out.String(), "stale") || strings.Contains(out.String(), "REVISION LAG") {
 		t.Fatalf("table=%s", out.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) != 3 || !strings.Contains(lines[0], "PIN REVISION") || !strings.HasSuffix(lines[1], "42") || !strings.HasSuffix(lines[2], "0") {
+		t.Fatalf("missing --expected-pin-revision values: %s", out.String())
 	}
 }
 func TestReleaseSubscribersFailsClosedWithoutProjection(t *testing.T) {

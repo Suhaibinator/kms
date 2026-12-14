@@ -137,22 +137,21 @@ func (c *CLI) cmdReleaseMigrate(args []string) int {
 	if err := validateMigrationOverrides(changes, contract); err != nil {
 		return c.releaseUsageError("%v", err)
 	}
-	var skipped []string
-	if artifact != nil && len(artifact.Parameters) > 0 {
-		skipped, err = c.applyArtifactOverrides(authCtx, kmsv1.NewConfigurationReleaseServiceClient(conn), ns, fromSchema.value, artifact, changes)
-		if err != nil {
-			return c.failErr("comparing artifact values with the source release", err)
-		}
-	}
-
 	request := &kmsv1.MigrateApplicationReleaseRequest{
 		Namespace:           ns,
 		SourceSchemaVersion: fromSchema.value,
 		SchemaVersion:       target.GetVersion(),
 		Contract:            contract,
-		Changes:             sortedMigrationChanges(changes),
 		MetadataJson:        *metadata,
 	}
+	var skipped []string
+	if artifact != nil && len(artifact.Parameters) > 0 {
+		skipped, err = c.applyArtifactOverrides(authCtx, kmsv1.NewConfigurationReleaseServiceClient(conn), request, artifact, changes)
+		if err != nil {
+			return c.failErr("comparing artifact values with the source release", err)
+		}
+	}
+	request.Changes = sortedMigrationChanges(changes)
 	client := kmsv1.NewAdminServiceClient(conn)
 	preview, err := client.MigrateApplicationRelease(authCtx, request)
 	if err != nil {
@@ -205,7 +204,9 @@ func (c *CLI) cmdReleaseMigrate(args []string) int {
 		ExpectedSourceVersion:            uint64Ptr(preview.GetSourceVersion()),
 		ExpectedSourceActivationRevision: uint64Ptr(preview.GetSourceActivationRevision()),
 	}
-	applied, err := client.MigrateApplicationRelease(authCtx, executeRequest)
+	executeCtx, cancelExecute := callContext()
+	defer cancelExecute()
+	applied, err := client.MigrateApplicationRelease(cf.authCtx(executeCtx), executeRequest)
 	if err != nil {
 		return c.failMigration("migrating release", err)
 	}
@@ -375,7 +376,7 @@ func contractFields(contract []*kmsv1.ApplicationContractField) map[string]*kmsv
 // anything else sends the artifact value so the migration edits or adds the
 // parameter. An explicit --pin wins over the artifact. The returned list
 // names the aliases whose artifact value already matched.
-func (c *CLI) applyArtifactOverrides(ctx context.Context, client kmsv1.ConfigurationReleaseServiceClient, ns *kmsv1.NamespaceRef, sourceSchema uint64, artifact *configstore.DefaultsArtifact, changes map[string]*kmsv1.ApplicationMigrationChange) ([]string, error) {
+func (c *CLI) applyArtifactOverrides(ctx context.Context, client kmsv1.ConfigurationReleaseServiceClient, request *kmsv1.MigrateApplicationReleaseRequest, artifact *configstore.DefaultsArtifact, changes map[string]*kmsv1.ApplicationMigrationChange) ([]string, error) {
 	type candidate struct {
 		parameter   configstore.DefaultsParameter
 		sourceAlias string
@@ -408,11 +409,15 @@ func (c *CLI) applyArtifactOverrides(ctx context.Context, client kmsv1.Configura
 		return []string{}, nil
 	}
 	resp, err := client.VerifyReleaseDefaults(ctx, &kmsv1.VerifyReleaseDefaultsRequest{
-		Namespace: ns, Profile: artifact.Profile, Entries: entries, SchemaVersion: uint64Ptr(sourceSchema),
+		Namespace: request.GetNamespace(), Profile: artifact.Profile, Entries: entries, SchemaVersion: uint64Ptr(request.GetSourceSchemaVersion()),
 	})
 	if err != nil {
 		return nil, err
 	}
+	// A matching value is omitted from the plan. Only the source we just
+	// compared can safely supply that value, even during the preview.
+	request.ExpectedSourceVersion = uint64Ptr(resp.GetVersion())
+	request.ExpectedSourceActivationRevision = uint64Ptr(resp.GetActivationRevision())
 	verdicts := map[string]string{}
 	for _, verdict := range resp.GetEntries() {
 		verdicts[verdict.GetAlias()] = verdict.GetVerdict()
