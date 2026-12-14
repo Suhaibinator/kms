@@ -464,9 +464,8 @@ func (m *subManager) applySecretChange(c *kmsv1.SecretMetadataChange, rev uint64
 	}
 }
 
-// setValue applies value for path, updating known state, parameter handlers,
-// the read cache, and the namespace's watchers — but only when the value
-// actually changed, which keeps event delivery idempotent for callers.
+// setValue applies value for path, invalidating the read cache and updating
+// known state. Watchers only receive notifications for actual value changes.
 //
 // rev fences stale writes. For a live event (reconcile=false) rev is the stream
 // revision and the write applies only if it is strictly newer than the key's
@@ -500,11 +499,15 @@ func (m *subManager) setValue(path, value string, present bool, version, rev uin
 	watchers := m.matchingWatchersLocked(r.ns)
 	m.mu.Unlock()
 
+	// A new version with identical text can still move labels. A delete
+	// can also be the first event for a key already read through the cache.
+	if changed || !reconcile {
+		m.client.cache.invalidateParam(path)
+	}
 	if !changed {
 		return
 	}
 
-	m.client.cache.invalidateParam(path)
 	for _, h := range handlers {
 		h(value, present)
 	}
@@ -577,9 +580,11 @@ func (m *subManager) reconcile() {
 	for _, n := range m.namespaces {
 		nsList = append(nsList, n)
 	}
-	paramPaths := make([]string, 0, len(m.paramHandlers))
-	for p := range m.paramHandlers {
-		paramPaths = append(paramPaths, p)
+	knownPaths := make([]string, 0, len(m.known))
+	for path, kv := range m.known {
+		if kv.present {
+			knownPaths = append(knownPaths, path)
+		}
 	}
 	m.mu.Unlock()
 
@@ -598,10 +603,9 @@ func (m *subManager) reconcile() {
 		listed[ns.String()] = m.reconcileNamespace(ctx, ns, snapRev, present)
 	}
 
-	// A registered hot-reload parameter absent from its (fully listed) namespace
-	// was deleted while the stream missed the event: revert it (defect M3). If
-	// the namespace could not be listed, keep the last-known value.
-	for _, p := range paramPaths {
+	// Namespace watchers can observe keys without a ParameterValue. Infer
+	// deletions for all previously present keys, only after a complete list.
+	for _, p := range knownPaths {
 		if _, ok := present[p]; ok {
 			continue
 		}

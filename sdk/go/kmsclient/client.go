@@ -352,22 +352,21 @@ func (c *Client) getParameter(ctx context.Context, r ref, o getOptions) (string,
 }
 
 // fetchParameter issues the GetParameter RPC unconditionally (skipping the cache
-// read) and refreshes the cache with the result. The subscription reconciler
-// uses it to detect drift the cache would otherwise hide.
+// read). Live handles use this to initialize from a fresh value.
 func (c *Client) fetchParameter(ctx context.Context, r ref, o getOptions) (string, error) {
-	cctx, cancel := c.callCtx(ctx)
-	defer cancel()
-	resp, err := c.params.GetParameter(cctx, &kmsv1.GetParameterRequest{
-		Ref:     r.resourceProto(),
-		Version: o.version,
-		Label:   o.label,
+	return c.cache.loadParam(r.display(), o.version, o.label, func() (string, error) {
+		cctx, cancel := c.callCtx(ctx)
+		defer cancel()
+		resp, err := c.params.GetParameter(cctx, &kmsv1.GetParameterRequest{
+			Ref:     r.resourceProto(),
+			Version: o.version,
+			Label:   o.label,
+		})
+		if err != nil {
+			return "", mapError(err)
+		}
+		return resp.GetParameter().GetValue(), nil
 	})
-	if err != nil {
-		return "", mapError(err)
-	}
-	value := resp.GetParameter().GetValue()
-	c.cache.putParam(r.display(), o.version, o.label, value)
-	return value, nil
 }
 
 // GetSecret returns a secret. The returned Secret redacts itself in logs and

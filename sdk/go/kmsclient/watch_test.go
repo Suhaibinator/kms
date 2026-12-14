@@ -980,3 +980,115 @@ func TestLateInitUsesFreshReadAfterOlderStreamState(t *testing.T) {
 		}
 	}
 }
+
+// A namespace watcher does not need a ParameterValue for reconciliation to
+// discover a missed delete. Recreating the key with the same text must then
+// count as a new put.
+func TestReconcileWatchOnlyDeletionAndRecreation(t *testing.T) {
+	c, srv := newTestClient(t, Config{CacheTTL: time.Hour})
+	events := make(chan Event, 4)
+	stop, err := c.Watch(t.Context(), func(ev Event) { events <- ev })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	checkEvent := func(want EventType) {
+		t.Helper()
+		select {
+		case ev := <-events:
+			if ev.Type != want || ev.Key != "billing/rate" || ev.Namespace != testNS {
+				t.Fatalf("got %+v, want %s for billing/rate", ev, want)
+			}
+		case <-time.After(waitTimeout):
+			t.Fatalf("missing %s for billing/rate", want)
+		}
+	}
+
+	srv.SetParameter(testNS, "billing/rate", "42")
+	c.sub.reconcile()
+	checkEvent(EventPut)
+	if value, err := c.GetParameter(t.Context(), "billing/rate"); err != nil || value != "42" {
+		t.Fatalf("prime cache = %q, %v", value, err)
+	}
+
+	srv.RemoveParameter(testNS, "billing/rate")
+	c.sub.reconcile()
+	if _, err := c.GetParameter(t.Context(), "billing/rate"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("read after missed deletion = %v, want ErrNotFound", err)
+	}
+	checkEvent(EventDelete)
+	c.sub.reconcile() // repeated absence must not fire a second delete
+	srv.SetParameter(testNS, "billing/rate", "42")
+	c.sub.reconcile()
+	checkEvent(EventPut)
+}
+
+func TestWatchInvalidatesCacheWithoutValueChange(t *testing.T) {
+	c, srv := newTestClient(t, Config{CacheTTL: time.Hour})
+	m := c.subs()
+	// The current value is unchanged, but a new version moves "previous".
+	m.applyChange(&kmsv1.ParameterChange{Ref: testResource("rate"), ChangeType: "put", Value: "42"}, 1)
+	srv.SetParameter(testNS, "rate", "41")
+	if v, err := c.GetParameter(t.Context(), "rate", WithLabel("previous")); err != nil || v != "41" {
+		t.Fatalf("prime previous = %q, %v", v, err)
+	}
+	srv.SetParameter(testNS, "rate", "42")
+	m.applyChange(&kmsv1.ParameterChange{Ref: testResource("rate"), ChangeType: "put", Value: "42"}, 2)
+	if v, err := c.GetParameter(t.Context(), "rate", WithLabel("previous")); err != nil || v != "42" {
+		t.Errorf("previous after same-value put = %q, %v", v, err)
+	}
+
+	// An ordinary GetParameter can populate the cache before the stream has
+	// observed the key. Its first event may be a delete.
+	srv.SetParameter(testNS, "other", "old")
+	if _, err := c.GetParameter(t.Context(), "other"); err != nil {
+		t.Fatal(err)
+	}
+	srv.RemoveParameter(testNS, "other")
+	m.applyChange(&kmsv1.ParameterChange{Ref: testResource("other"), ChangeType: "delete"}, 3)
+	if _, err := c.GetParameter(t.Context(), "other"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("read after delete = %v, want ErrNotFound", err)
+	}
+}
+
+// The server has already answered the read when a write commits. Simulate the
+// older response reaching the caller after the write invalidates the cache.
+type delayedParameterResponse struct {
+	kmsv1.ParameterServiceClient
+	afterRead func()
+}
+
+func (d delayedParameterResponse) GetParameter(ctx context.Context, req *kmsv1.GetParameterRequest, opts ...grpc.CallOption) (*kmsv1.GetParameterResponse, error) {
+	resp, err := d.ParameterServiceClient.GetParameter(ctx, req, opts...)
+	d.afterRead()
+	return resp, err
+}
+
+func TestLateReadCannotRepopulateInvalidatedCache(t *testing.T) {
+	for _, cause := range []string{"write", "watch"} {
+		t.Run(cause, func(t *testing.T) {
+			c, srv := newTestClient(t, Config{CacheTTL: time.Hour})
+			srv.SetParameter(testNS, "rate", "old")
+			var once sync.Once
+			c.params = delayedParameterResponse{c.params, func() {
+				once.Do(func() {
+					if cause == "write" {
+						if _, err := c.PutParameter(t.Context(), "rate", "new"); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						srv.SetParameter(testNS, "rate", "new")
+						c.subs().applyChange(&kmsv1.ParameterChange{Ref: testResource("rate"), ChangeType: "put", Value: "new"}, 2)
+					}
+				})
+			}}
+			if v, err := c.GetParameter(t.Context(), "rate"); err != nil || v != "old" {
+				t.Fatalf("overlapping read = %q, %v", v, err)
+			}
+			if v, err := c.GetParameter(t.Context(), "rate"); err != nil || v != "new" {
+				t.Fatalf("read after invalidation = %q, %v", v, err)
+			}
+		})
+	}
+}
