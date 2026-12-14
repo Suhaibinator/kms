@@ -357,6 +357,9 @@ class AsyncSubscriptionManager:
                 failed = True
                 page_failed = True
             if not page_failed:
+                # A complete listing also covers cached and in-flight
+                # point reads that were never tracked in _known.
+                self._client._cache.invalidate_parameters_in_namespaces([(env, app)])
                 for rk in param_keys.get((env, app), ()):
                     if rk not in present:
                         self._apply_parameter(

@@ -124,7 +124,9 @@ client = Client("localhost:8443", namespace="dev/app", insecure=True)
 
 Set `cache_ttl` (seconds) to cache `get_parameter` reads. Secret plaintext is
 never cached. Parameter entries are invalidated by writes through the client
-and by watch events when a subscription is active.
+and by watch events when a subscription is active. A full watch snapshot or a
+complete reconciliation listing also invalidates all cached parameter reads
+in the covered namespace, including keys deleted while disconnected.
 
 ```python
 client = Client(

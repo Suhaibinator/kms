@@ -525,6 +525,9 @@ class _SubManager:
             if present is None:
                 failed = True
                 continue  # listing failed; keep last-known values for this namespace
+            # A deleted key may have been read directly and never appeared
+            # in _known. Invalidate cached values and fence in-flight reads.
+            self._client._cache.invalidate_parameters_in_namespaces([(env, app)])
             for rk in param_keys.get((env, app), ()):
                 if rk not in present:
                     self._set_value(rk, "", False, 0, snap_rev, reconcile=True)
