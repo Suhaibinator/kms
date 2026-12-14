@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"slices"
 	"time"
 
 	"gorm.io/gorm"
@@ -245,39 +246,65 @@ func (s *SQLStore) GetParameterInfo(ctx context.Context, ref domain.Ref) (domain
 	return out, err
 }
 
-// currentParameter loads a parameter at its "current" label. It returns
-// (_, false, nil) when the parameter has no current label or version row.
-func currentParameter(db *gorm.DB, ns domain.NamespaceRef, p parameterModel) (domain.Parameter, bool, error) {
-	var lm parameterLabelModel
-	err := db.Where("parameter_id = ? AND label = ?", p.ID, domain.LabelCurrent).First(&lm).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return domain.Parameter{}, false, nil
+type currentParameterRow struct {
+	ID          int64
+	Env         string
+	App         string
+	Key         string
+	Value       string
+	ContentType string
+	Version     int64
+	Metadata    string
+	CreatedBy   string
+	CreatedAt   string
+}
+
+// Resolve current versions before pagination. The inner joins omit parameters
+// missing their current label or version, just as in a subscription snapshot.
+func currentParameterQuery(tx *gorm.DB) *gorm.DB {
+	return tx.Table("parameters AS p").
+		Select("p.id AS id, n.env AS env, n.app AS app, p.name AS key, "+
+			"pv.value AS value, pv.content_type AS content_type, "+
+			"pv.version_number AS version, pv.metadata_json AS metadata, "+
+			"pv.created_by AS created_by, pv.created_at AS created_at").
+		Joins("JOIN namespaces n ON n.id = p.namespace_id").
+		Joins("JOIN parameter_labels pl ON pl.parameter_id = p.id AND pl.label = ?", domain.LabelCurrent).
+		Joins("JOIN parameter_versions pv ON pv.parameter_id = p.id AND pv.version_number = pl.version_number")
+}
+
+// Fetch every label for a page in one query. Larger snapshots use bounded
+// batches to stay below SQLite's limit on bound parameters in an IN clause.
+func appendCurrentParameters(tx *gorm.DB, out []domain.Parameter, rows []currentParameterRow) ([]domain.Parameter, error) {
+	const labelBatchSize = 1000
+	out = slices.Grow(out, len(rows))
+	for batch := range slices.Chunk(rows, labelBatchSize) {
+		ids := make([]int64, len(batch))
+		labels := make(map[int64]map[string]uint64, len(batch))
+		for i, r := range batch {
+			ids[i] = r.ID
+			labels[r.ID] = make(map[string]uint64)
+		}
+		var lbls []parameterLabelModel
+		if err := tx.Where("parameter_id IN ?", ids).Find(&lbls).Error; err != nil {
+			return nil, err
+		}
+		for _, l := range lbls {
+			labels[l.ParameterID][l.Label] = uint64(l.VersionNumber)
+		}
+		for _, r := range batch {
+			out = append(out, domain.Parameter{
+				Ref:         domain.Ref{NS: domain.NamespaceRef{Env: r.Env, App: r.App}, Key: r.Key},
+				Value:       r.Value,
+				ContentType: r.ContentType,
+				Version:     uint64(r.Version),
+				Metadata:    r.Metadata,
+				CreatedBy:   r.CreatedBy,
+				CreatedAt:   parseTime(r.CreatedAt),
+				Labels:      labels[r.ID],
+			})
+		}
 	}
-	if err != nil {
-		return domain.Parameter{}, false, err
-	}
-	var pv parameterVersionModel
-	err = db.Where("parameter_id = ? AND version_number = ?", p.ID, lm.VersionNumber).First(&pv).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
-		return domain.Parameter{}, false, nil
-	}
-	if err != nil {
-		return domain.Parameter{}, false, err
-	}
-	labels, err := loadParamLabels(db, p.ID)
-	if err != nil {
-		return domain.Parameter{}, false, err
-	}
-	return domain.Parameter{
-		Ref:         domain.Ref{NS: ns, Key: p.Name},
-		Value:       pv.Value,
-		ContentType: pv.ContentType,
-		Version:     uint64(lm.VersionNumber),
-		Metadata:    pv.MetadataJSON,
-		CreatedBy:   pv.CreatedBy,
-		CreatedAt:   parseTime(pv.CreatedAt),
-		Labels:      labels,
-	}, true, nil
+	return out, nil
 }
 
 // ListParameters returns each parameter in ns matching keyPrefix at its
@@ -295,30 +322,21 @@ func (s *SQLStore) ListParameters(ctx context.Context, ns domain.NamespaceRef, k
 		if err != nil {
 			return err
 		}
-		q := tx.Model(&parameterModel{}).Where("namespace_id = ?", nsID)
+		q := currentParameterQuery(tx).Where("p.namespace_id = ?", nsID)
 		if after != "" {
-			q = q.Where("name > ?", after)
+			q = q.Where("p.name > ?", after)
 		}
-		q = applyKeyPrefix(q, "name", keyPrefix)
-		var rows []parameterModel
-		if err := q.Order("name ASC").Limit(limit + 1).Find(&rows).Error; err != nil {
+		q = applyKeyPrefix(q, "p.name", keyPrefix)
+		var rows []currentParameterRow
+		if err := q.Order("p.name ASC").Limit(limit + 1).Scan(&rows).Error; err != nil {
 			return err
 		}
 		if len(rows) > limit {
 			rows = rows[:limit]
-			next = encodeToken(rows[len(rows)-1].Name)
+			next = encodeToken(rows[len(rows)-1].Key)
 		}
-		out = make([]domain.Parameter, 0, len(rows))
-		for _, p := range rows {
-			param, ok, err := currentParameter(tx, ns, p)
-			if err != nil {
-				return err
-			}
-			if ok {
-				out = append(out, param)
-			}
-		}
-		return nil
+		out, err = appendCurrentParameters(tx, []domain.Parameter{}, rows)
+		return err
 	}, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, "", err
