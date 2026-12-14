@@ -215,15 +215,19 @@ stop = client.watch(on_event)                         # the client's namespace
 stop()
 ```
 
-The SDK owns the connection lifecycle: it subscribes on startup, acks
-heartbeats, reconnects with exponential backoff + jitter (1s base, 60s cap)
-resuming from the last seen revision, and reconciles every 5 minutes by listing
-the subscribed namespace. Enumeration is capped at 1,000 pages; if listing
-fails or the cap is reached with more pages pending, fetched values are applied
-but deletions are not inferred. Events are applied idempotently by revision.
-Callbacks run serially on a single dedicated dispatch thread with a bounded
-queue (a full queue drops notifications, never values; an exception is logged),
-so a slow callback does not stall the stream but does delay later callbacks.
+The SDK subscribes on startup and acknowledges heartbeats. After a disconnect
+it resumes from the last seen revision with exponential backoff and jitter
+(1s base, 60s cap). Adding a new namespace interrupts any backoff and requests
+a fresh parameter snapshot for the expanded subscription, so watchers receive
+existing values in that namespace. Both sync and async clients also
+reconcile every 5 minutes by listing each subscribed namespace.
+If listing fails or reaches the 1,000-page cap with more pages pending, the SDK
+applies fetched values and skips deletion detection for that namespace.
+Events are applied idempotently by revision.
+
+Callbacks run serially on a dedicated thread for `Client` or an event-loop task
+for `AsyncClient`. A slow callback delays later callbacks. A full callback
+queue drops notifications while parameter handles continue to update.
 Env-var-overridden values are pinned and do not hot-reload.
 
 ## Atomic configuration releases

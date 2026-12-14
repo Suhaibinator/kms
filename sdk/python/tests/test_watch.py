@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 
+import pytest
+
+import kms_paramstore.async_watch as async_watch_module
 import kms_paramstore.watch as watch_module
-from kms_paramstore import Client, EventType, ParameterValue
+from kms_paramstore import AsyncClient, Client, EventType, ParameterValue
 from kms_paramstore._gen import kms_pb2
 from kms_paramstore._refs import NamespaceRef
 from tests.conftest import NS, NS_APP, NS_ENV
@@ -17,6 +21,12 @@ def _namespaces(store):
     for s in store.subs:
         out.extend(s.namespaces)
     return out
+
+
+def _disconnect(sub):
+    with sub.cond:
+        sub.closed = True
+        sub.cond.notify()
 
 
 def test_watch_fires_for_every_key_in_namespace(client, server):
@@ -62,6 +72,109 @@ def test_watch_namespace_other(client, server):
         assert wait_until(lambda: any(e.key == "k" and e.namespace == "other/svc" for e in received))
     finally:
         stop()
+
+
+def test_namespace_added_during_subscribe_restarts_stream(client, server, monkeypatch):
+    _addr, store = server
+    subscribe = client._watch_stub.Subscribe
+    received = []
+
+    def subscribe_with_new_namespace(*args, **kwargs):
+        # The original registration has been constructed, but the manager
+        # has no gRPC call to cancel yet.
+        monkeypatch.setattr(client._watch_stub, "Subscribe", subscribe)
+        client.watch_namespace("other/svc", received.append)
+        return subscribe(*args, **kwargs)
+
+    monkeypatch.setattr(client._watch_stub, "Subscribe", subscribe_with_new_namespace)
+    client.watch(received.append)
+    assert wait_until(lambda: ("other", "svc") in _namespaces(store))
+    store.put_param("/other/svc/key", value="two")
+    store.put_param("/prod/app/key", value="one")
+    assert wait_until(lambda: {ev.value for ev in received} == {"one", "two"})
+
+
+def test_expanded_watch_requests_snapshot_then_resumes(client, server):
+    _addr, store = server
+    store.put_param("/other/svc/key", value="already there")
+    _, revision = store.put_param("/prod/app/key", value="initial")
+    client.watch(lambda _: None)
+    assert wait_until(lambda: client.current_revision == revision)
+
+    received = []
+    client.watch_namespace("other/svc", received.append)
+    assert wait_until(lambda: bool(received))
+    assert received[0].value == "already there"
+    expanded = next(sub for sub in store.subs if ("other", "svc") in sub.namespaces)
+    assert expanded.last_seen_revision == 0
+    _disconnect(expanded)
+    assert wait_until(lambda: any(s.last_seen_revision == revision for s in store.subs))
+
+
+@pytest.mark.parametrize("via_parameter", [False, True])
+def test_async_adding_namespace_keeps_both_subscriptions_live(server, via_parameter):
+    addr, store = server
+    store.put_param("/prod/app/key", value="before")
+    store.put_param("/other/svc/key", value="initial")
+
+    class Config:
+        field = ParameterValue("/other/svc/key")
+
+    async def exercise():
+        async with AsyncClient(addr, namespace=NS, insecure=True) as client:
+            original = asyncio.Queue()
+            added = asyncio.Queue()
+            await client.watch(original.put_nowait)
+            assert (await asyncio.wait_for(original.get(), timeout=5)).value == "before"
+
+            if via_parameter:
+                cfg = Config()
+                await client.resolve(cfg)
+                cfg.field.on_change(lambda old, new: added.put_nowait(new))
+            else:
+                await client.watch_namespace("other/svc", lambda ev: added.put_nowait(ev.value))
+                assert await asyncio.wait_for(added.get(), timeout=5) == "initial"
+            assert await asyncio.to_thread(wait_until, lambda: ("other", "svc") in _namespaces(store))
+            expanded = next(sub for sub in store.subs if ("other", "svc") in sub.namespaces)
+            assert expanded.last_seen_revision == 0
+            store.put_param("/other/svc/key", value="new")
+            _, revision = store.put_param("/prod/app/key", value="after")
+            assert (await asyncio.wait_for(original.get(), timeout=5)).value == "after"
+            assert await asyncio.wait_for(added.get(), timeout=5) == "new"
+            assert client.watch_status.state == "connected"
+            _disconnect(expanded)
+            assert await asyncio.to_thread(
+                wait_until, lambda: any(s.last_seen_revision == revision for s in store.subs)
+            )
+
+    asyncio.run(exercise())
+
+
+def test_namespace_change_interrupts_reconnect_backoff(client, server, monkeypatch):
+    _addr, store = server
+    monkeypatch.setattr(watch_module, "backoff_delay", lambda _: 60.0)
+    client.watch(lambda _: None)
+    assert wait_until(lambda: bool(store.subs))
+    _disconnect(store.subs[0])
+    assert wait_until(lambda: client.watch_status.state == "reconnecting")
+    client.watch_namespace("other/svc", lambda _: None)
+    assert wait_until(lambda: ("other", "svc") in _namespaces(store))
+
+
+def test_async_namespace_change_interrupts_reconnect_backoff(server, monkeypatch):
+    addr, store = server
+    monkeypatch.setattr(async_watch_module, "backoff_delay", lambda _: 60.0)
+
+    async def exercise():
+        async with AsyncClient(addr, namespace=NS, insecure=True) as client:
+            await client.watch(lambda _: None)
+            assert await asyncio.to_thread(wait_until, lambda: bool(store.subs))
+            _disconnect(store.subs[0])
+            assert await asyncio.to_thread(wait_until, lambda: client.watch_status.state == "reconnecting")
+            await client.watch_namespace("other/svc", lambda _: None)
+            assert await asyncio.to_thread(wait_until, lambda: ("other", "svc") in _namespaces(store))
+
+    asyncio.run(exercise())
 
 
 def test_watch_stop_unregisters(client, server):
@@ -255,6 +368,20 @@ def test_reconcile_page_cap_is_incomplete(client, monkeypatch):
 
     assert present is None, "a capped, partially listed namespace must be incomplete"
     assert calls == ["", "more"]
+
+
+def test_reconcile_reports_missed_delete_to_namespace_watcher(client, server):
+    _addr, store = server
+    store.put_param("/prod/app/key", value="present")
+    received = []
+    client.watch(received.append)
+    assert wait_until(lambda: bool(received))
+    with store.lock:
+        del store.params[(NS_ENV, NS_APP, "key")]
+    client._subs()._reconcile()
+    assert wait_until(lambda: len(received) == 2)
+    assert received[1].type == EventType.DELETE
+    assert received[1].path == "/prod/app/key"
 
 
 def test_no_default_keeps_last_known_on_delete(server):

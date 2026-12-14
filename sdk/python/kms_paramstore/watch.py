@@ -22,7 +22,7 @@ import random
 import threading
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, Dict, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from . import errors
 from ._gen import kms_pb2
@@ -146,6 +146,14 @@ def _proto_ref_key(pref) -> _RefKey:
     return (pref.namespace.env, pref.namespace.app, pref.key)
 
 
+def _keys_by_namespace(keys: Iterable[_RefKey]) -> Dict[_NSKey, List[_RefKey]]:
+    """Group deletion candidates once, before any reconciliation RPCs."""
+    grouped: Dict[_NSKey, List[_RefKey]] = {}
+    for rk in keys:
+        grouped.setdefault((rk[0], rk[1]), []).append(rk)
+    return grouped
+
+
 class _SubManager:
     def __init__(self, client: "Client", reconcile_interval: float = _DEFAULT_RECONCILE_INTERVAL) -> None:
         self._client = client
@@ -156,6 +164,9 @@ class _SubManager:
         # against this scope (not the live namespace set, which may have grown
         # since the request was sent).
         self._stream_namespaces: List[_NSKey] = []
+        # Only resume from a cursor after a snapshot covered the entire
+        # namespace set. Keep requesting it if registration was interrupted.
+        self._snapshot_namespaces: List[_NSKey] = []
         self._param_handlers: Dict[_RefKey, List[ParamHandler]] = {}
         self._known: Dict[_RefKey, _Known] = {}
         self._watchers: List[_Watcher] = []
@@ -174,7 +185,6 @@ class _SubManager:
 
         self._stop_event = threading.Event()
         self._restart_event = threading.Event()
-        self._restart_requested = False
         self._reconcile_interval = reconcile_interval
 
         self._current_responses = None  # grpc call object, cancellable
@@ -250,10 +260,6 @@ class _SubManager:
         # last one seen (idempotent, at-least-once).
         return rev == 0 or rev > self._get_rev()
 
-    def _snapshot_namespaces(self) -> List[_NSKey]:
-        with self._lock:
-            return sorted(self._namespaces)
-
     def status(self) -> WatchStatus:
         with self._lock:
             return WatchStatus(
@@ -276,7 +282,6 @@ class _SubManager:
     # --- lifecycle ---------------------------------------------------------
 
     def _signal_restart(self) -> None:
-        self._restart_requested = True
         self._restart_event.set()
         resp = self._current_responses
         if resp is not None:
@@ -287,13 +292,7 @@ class _SubManager:
 
     def stop(self) -> None:
         self._stop_event.set()
-        self._restart_event.set()
-        resp = self._current_responses
-        if resp is not None:
-            try:
-                resp.cancel()
-            except Exception:
-                pass
+        self._signal_restart()
         for t in self._threads:
             t.join(timeout=2.0)
         with self._lock:
@@ -302,30 +301,29 @@ class _SubManager:
     def _run(self) -> None:
         attempt = 0
         while not self._stop_event.is_set():
-            self._restart_requested = False
             self._restart_event.clear()
             err = self._run_stream()
             if self._stop_event.is_set():
                 return
-            if self._restart_requested:
+            if self._restart_event.is_set():
                 attempt = 0
                 continue  # namespace set changed: reconnect immediately
             delay = backoff_delay(attempt)
             attempt += 1
             self._log("watch stream ended (%s); reconnecting in %.2fs", err, delay)
-            # Interruptible sleep.
-            if self._stop_event.wait(timeout=delay):
-                return
+            if self._restart_event.wait(timeout=delay):
+                attempt = 0
 
     def _run_stream(self) -> Optional[Exception]:
         out_q: "queue.Queue[Optional[kms_pb2.SubscribeRequest]]" = queue.Queue()
-        nss = self._snapshot_namespaces()
         with self._lock:
-            self._stream_namespaces = list(nss)
+            nss = sorted(self._namespaces)
+            self._stream_namespaces = nss
+            cursor = self._last_rev if nss == self._snapshot_namespaces else 0
         registration = kms_pb2.SubscribeRequest(
             client_name=self._client._client_name,
             namespaces=[kms_pb2.NamespaceRef(env=env, app=app) for (env, app) in nss],
-            last_seen_revision=self._get_rev(),
+            last_seen_revision=cursor,
         )
 
         def request_iter():
@@ -343,6 +341,11 @@ class _SubManager:
                 request_iter(), metadata=self._client._auth_metadata()
             )
             self._current_responses = responses
+            # A namespace may have been added (or the client closed) while
+            # Subscribe was opening, before there was a call to cancel.
+            if self._restart_event.is_set() or self._stop_event.is_set():
+                responses.cancel()
+                return None
             with self._lock:
                 self._state = "connected"
                 self._connected_at_unix_ms = int(time.time() * 1000)
@@ -402,6 +405,8 @@ class _SubManager:
             self._set_value(rk, p.value, True, p.version, rev)
         for rk in self._absent_known_keys(present):
             self._set_value(rk, "", False, 0, rev)
+        with self._lock:
+            self._snapshot_namespaces = stream_namespaces
 
     def _absent_known_keys(self, present: Set[_RefKey]) -> List[_RefKey]:
         """Known-present keys within the current stream's namespaces missing from the snapshot."""
@@ -508,25 +513,20 @@ class _SubManager:
         with self._lock:
             self._last_reconcile_attempt_at_unix_ms = int(time.time() * 1000)
             namespaces = list(self._namespaces)
-            param_keys = set(self._param_handlers.keys())
+            # Include keys seen only by namespace watchers. Capture the revision
+            # with them so newer live changes win over these reads.
+            param_keys = _keys_by_namespace(rk for rk, known in self._known.items() if known.present)
+            snap_rev = self._last_rev
 
-        # Capture the snapshot revision before any read. Every value fetched
-        # reflects the store at least as of this revision; a live event that
-        # lands with a higher revision while we read wins over these (now stale)
-        # reads, enforced by reconcile=True in _set_value.
-        snap_rev = self._get_rev()
-
-        # List the whole subscribed namespace and reconcile by exact key. A
-        # registered parameter absent from its namespace listing was deleted
-        # while the stream missed the event; revert it (present=False).
+        # Only infer deletions from a complete namespace listing.
         failed = False
         for env, app in namespaces:
             present = self._reconcile_namespace(NamespaceRef(env, app), snap_rev)
             if present is None:
                 failed = True
                 continue  # listing failed; keep last-known values for this namespace
-            for rk in param_keys:
-                if rk[0] == env and rk[1] == app and rk not in present:
+            for rk in param_keys.get((env, app), ()):
+                if rk not in present:
                     self._set_value(rk, "", False, 0, snap_rev, reconcile=True)
         with self._lock:
             if failed:
