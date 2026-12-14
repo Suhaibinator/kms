@@ -191,13 +191,17 @@ export class ReadCache {
     this.invalidateParameter(path);
   }
 
-  /** Invalidate every cached parameter selector in authoritative snapshot scope. */
-  invalidateParametersInNamespaces(namespaces: Iterable<NamespaceRef | string>): void {
+  /** Drop all selectors in scope, optionally preserving paths handled by reconciliation. */
+  invalidateParametersInNamespaces(
+    namespaces: Iterable<NamespaceRef | string>,
+    exceptPaths?: ReadonlySet<string>,
+  ): void {
     this.#parameterCount = this.#invalidateNamespaces(
       this.#parameters,
       this.#parameterGenerations,
       this.#parameterCount,
       namespaces,
+      exceptPaths,
     );
   }
 
@@ -215,6 +219,7 @@ export class ReadCache {
     generations: GenerationMap,
     count: number,
     namespaces: Iterable<NamespaceRef | string>,
+    exceptPaths?: ReadonlySet<string>,
   ): number {
     if (!this.enabled) return count;
     const scope = new Set<string>();
@@ -225,10 +230,12 @@ export class ReadCache {
     if (scope.size === 0) return count;
 
     for (const [path, state] of generations) {
+      if (exceptPaths?.has(path)) continue;
       const ref = refOf(path);
       if (ref !== undefined && scope.has(namespaceKey(ref.namespace))) state.epoch = {};
     }
     for (const [path, entries] of cache) {
+      if (exceptPaths?.has(path)) continue;
       const ref = refOf(path);
       if (ref === undefined || !scope.has(namespaceKey(ref.namespace))) continue;
       count -= entries.size;

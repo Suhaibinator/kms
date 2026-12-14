@@ -382,6 +382,40 @@ describe("shared watches", () => {
     await client.close();
   });
 
+  it("waits for async ParameterValue callbacks and drains the queue after rejection", async () => {
+    const ref = resolveRef("flag", "prod/api");
+    const transport = new FakeTransport(() => ({
+      parameter: { ref, value: "off", version: 1n, labels: {} },
+    }));
+    const warn = vi.fn();
+    const client = new KmsClient({ transport, namespace: "prod/api", logger: { warn } });
+    const value = new ParameterValue("flag");
+    await value.init(client);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const callback = vi.fn(async (_old: string, next: string) => {
+      if (next === "one") {
+        await pending;
+        throw new Error("observer failed");
+      }
+    });
+    value.onChange(callback);
+    value.applyUpdate("one");
+    value.applyUpdate("two");
+    await waitFor(() => callback.mock.calls.length > 0);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(callback).toHaveBeenCalledTimes(1);
+    expect(value.get()).toBe("two");
+
+    release();
+    await waitFor(() => callback.mock.calls.length === 2);
+    expect(warn).toHaveBeenCalledWith("KMS change callback rejected for flag");
+    expect(callback).toHaveBeenLastCalledWith("one", "two");
+    await client.close();
+  });
+
   it("fences a watch callback already queued when its watcher stops", async () => {
     const transport = new FakeTransport(() => ({ parameters: [], nextPageToken: "" }));
     const client = new KmsClient({ transport, namespace: "prod/api" });
@@ -490,6 +524,7 @@ describe("shared watches", () => {
     await waitFor(() => transport.calls.some((call) => call.path.endsWith("/ListParameters")));
 
     stop();
+    expect(transport.calls[0]?.options.signal?.aborted).toBe(true);
     finishList({
       parameters: [
         {
@@ -635,6 +670,30 @@ describe("shared watches", () => {
     await waitFor(() => events.some((event) => event.type === "delete"));
 
     stop();
+    await client.close();
+  });
+
+  it("evicts point reads missing from a complete reconciliation only within its scope", async () => {
+    const transport = new FakeTransport((path, request) => {
+      if (path.endsWith("/ListParameters")) return { parameters: [], nextPageToken: "" };
+      const { ref } = request as { ref: ReturnType<typeof resolveRef> };
+      return { parameter: { ref, value: "cached", version: 1n, labels: {} } };
+    });
+    const client = new KmsClient({
+      transport,
+      namespace: "prod/api",
+      cacheTtlMs: 60_000,
+      reconcileIntervalMs: 5,
+    });
+    await client.getParameter("missing");
+    await client.getParameter("/prod/worker/other");
+    const callback = vi.fn();
+    await client.watch(callback);
+    await waitFor(() => client.watchStatus.reconciliation === "healthy");
+
+    expect(client._cache().getParameter("/prod/api/missing")).toBeUndefined();
+    expect(client._cache().getParameter("/prod/worker/other")).toBe("cached");
+    expect(callback).not.toHaveBeenCalled();
     await client.close();
   });
 
@@ -850,6 +909,68 @@ describe("shared watches", () => {
     expect((await client.getSecret("secret")).text()).toBe("value-2");
     await client.close();
   });
+
+  it.each(["stream", "poll"])(
+    "refreshes previous on a same-value put via %s without repeating the callback",
+    async (source) => {
+      const ref = resolveRef("flag", "prod/api");
+      let version = 2n;
+      let polls = 0;
+      const current = () => ({ ref, value: "on", contentType: "string", version, labels: {} });
+      const transport = new FakeTransport((path) => {
+        if (path.endsWith("/ListParameters")) {
+          polls++;
+          return { parameters: [current()], nextPageToken: "" };
+        }
+        return {
+          parameter: {
+            ref,
+            version: version - 1n,
+            value: version === 2n ? "off" : "on",
+            labels: {},
+          },
+        };
+      });
+      const client = new KmsClient({
+        transport,
+        namespace: "prod/api",
+        cacheTtlMs: 60_000,
+        reconcileIntervalMs: source === "poll" ? 5 : 60_000,
+      });
+      const callback = vi.fn();
+      await client.watch(callback);
+      const stream = transport.streams[0] as FakeDuplex<SubscribeRequest, SubscribeEvent>;
+      const observe = async () => {
+        if (source === "poll") {
+          const before = polls;
+          await waitFor(() => polls > before);
+        } else {
+          stream.emit({
+            event: {
+              $case: "change",
+              value: { ...current(), changeType: "put", label: "current" },
+            },
+            revision: version,
+          });
+          await waitFor(() => client.currentRevision === version);
+        }
+      };
+      await observe();
+      await waitFor(() => callback.mock.calls.length === 1);
+      const selector = { label: "previous" };
+      expect(await client.getParameter("flag", selector)).toBe("off");
+      await observe();
+      expect(await client.getParameter("flag", selector)).toBe("off");
+      expect(transport.calls.filter((call) => call.path.endsWith("/GetParameter"))).toHaveLength(1);
+
+      version = 3n;
+      await observe();
+      expect(await client.getParameter("flag", selector)).toBe("on");
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(callback).toHaveBeenCalledOnce();
+      await client.close();
+    },
+  );
 
   it("invalidates an ordinary cached parameter omitted by a full snapshot", async () => {
     let reads = 0;

@@ -88,6 +88,12 @@ a minor release may contain documented breaking changes.
 
 ### Fixed
 
+- Parameter watches now refresh cached labels after same-value writes and
+  evict point reads missing from a complete namespace listing. Changing the
+  watched namespaces cancels obsolete reconciliation calls.
+- Concurrent `ParameterValue.init` calls share subscription failures, and
+  `KmsClient` waits for async `onChange` callbacks before dispatching the next
+  notification.
 - Generated schema digests now hash the same whitespace-compacted JSON that
   KMS stores at registration, including schemas with integer bounds beyond
   JavaScript's safe integer range.

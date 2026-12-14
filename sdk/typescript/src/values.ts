@@ -374,8 +374,10 @@ export class ParameterValue {
 
   /** Resolve and, by default, register on the client's shared subscription. */
   async init(client: ValueResolver, options: ValueReadOptions = {}): Promise<void> {
-    if (this.#initialized) return;
+    // Registration can seed a live value synchronously, so #initialized is
+    // already true while the subscription attempt can still fail.
     if (this.#initializing !== undefined) return this.#initializing;
+    if (this.#initialized) return;
     const pending = this.#initialize(client, options);
     this.#initializing = pending;
     try {
@@ -486,7 +488,8 @@ export class ParameterValue {
     for (const registration of [...this.#callbacks]) {
       const invoke = () => {
         if (registration.active && !this.#disposed) {
-          registration.callback(oldValue, newValue);
+          // Forward returned promises to the client's serial dispatcher.
+          return registration.callback(oldValue, newValue);
         }
       };
       if (this.#client?._enqueueCallback !== undefined) this.#client._enqueueCallback(invoke);
