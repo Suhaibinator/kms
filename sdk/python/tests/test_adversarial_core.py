@@ -722,12 +722,17 @@ def test_async_reconcile_uses_captured_fence_and_tombstones_absence():
 
         async def listing(_namespace, **kwargs):
             manager._apply_parameter(changing, "live", True, 2, 5)
+            # A parameter registered after the listing started was never
+            # covered by that listing, even if its initial revision is zero.
+            ref = Ref(NamespaceRef("prod", "app"), "new")
+            manager.register_parameter(ref, "fresh", lambda *_: None)
             return Page((Parameter("prod", "app", "changing", "stale", "string", 1),))
 
         client._list_parameters_ref = listing
         await manager._reconcile_once()
         assert manager._known[changing] == ("live", True, 5)
         assert manager._known[absent] == ("", False, 3)
+        assert manager._known[("prod", "app", "new")] == ("fresh", True, 0)
 
     asyncio.run(exercise())
 
@@ -751,21 +756,29 @@ def test_async_unknown_event_does_not_advance_and_key_revision_never_regresses()
     asyncio.run(exercise())
 
 
-def test_async_watch_run_terminates_when_cancelled_without_client_close():
+@pytest.mark.parametrize("restarting", [False, True])
+def test_async_watch_run_terminates_when_cancelled_without_client_close(restarting):
     async def exercise() -> None:
         client = SimpleNamespace(_cache=Cache(0), _logf=lambda *args: None)
         manager = AsyncSubscriptionManager(client)
+        opened = asyncio.Event()
         never = asyncio.Event()
+        attempts = []
 
         async def blocked_stream():
+            attempts.append(None)
+            opened.set()
             await never.wait()
 
         manager._run_stream = blocked_stream
         task = asyncio.create_task(manager._run())
-        await asyncio.sleep(0)
+        await opened.wait()
+        if restarting:
+            manager._restart.set()
         task.cancel()
         await asyncio.wait_for(task, timeout=0.5)
         assert task.done()
+        assert len(attempts) == 1
         assert not manager._closed
 
     asyncio.run(exercise())

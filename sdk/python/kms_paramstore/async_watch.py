@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import random
 import time
 from typing import Awaitable, Callable, Dict, Optional, Set, Tuple, Union
 
 from ._gen import kms_pb2
 from ._refs import NamespaceRef, Ref
-from .watch import Event, EventType, WatchStatus
+from .watch import Event, EventType, WatchStatus, _keys_by_namespace, backoff_delay
 
 AsyncWatchCallback = Callable[[Event], Union[object, Awaitable[object]]]
 ParameterHandler = Callable[[str, bool], None]
@@ -25,6 +24,7 @@ class AsyncSubscriptionManager:
         self._client = client
         self._reconcile_interval = reconcile_interval
         self._namespaces: Set[_NSKey] = set()
+        self._snapshot_namespaces: Set[_NSKey] = set()
         self._watchers: Dict[int, Tuple[NamespaceRef, AsyncWatchCallback]] = {}
         self._parameter_handlers: Dict[_RefKey, Set[ParameterHandler]] = {}
         self._known: Dict[_RefKey, Tuple[str, bool, int]] = {}
@@ -44,7 +44,7 @@ class AsyncSubscriptionManager:
         self._callback_queue: asyncio.Queue[Callable[[], Union[object, Awaitable[object]]]] = asyncio.Queue(1024)
         self._callback_task: Optional[asyncio.Task[None]] = None
         self._call = None
-        self._restart = False
+        self._restart = asyncio.Event()
         self._closed = False
 
     @property
@@ -81,13 +81,7 @@ class AsyncSubscriptionManager:
             handler(previous[0], previous[1])
         handlers = self._parameter_handlers.setdefault(rk, set())
         handlers.add(handler)
-        ns_key = (ref.ns.env, ref.ns.app)
-        added = ns_key not in self._namespaces
-        self._namespaces.add(ns_key)
-        self._ensure_started()
-        if added and self._call is not None:
-            self._restart = True
-            self._call.cancel()
+        self._subscribe(ref.ns)
         active = True
 
         def stop() -> None:
@@ -109,15 +103,7 @@ class AsyncSubscriptionManager:
         self._next_id += 1
         watcher_id = self._next_id
         self._watchers[watcher_id] = (namespace, callback)
-        ns_key = (namespace.env, namespace.app)
-        added = ns_key not in self._namespaces
-        self._namespaces.add(ns_key)
-        if self._run_task is None:
-            self._ensure_started()
-        elif added:
-            self._restart = True
-            if self._call is not None:
-                self._call.cancel()
+        self._subscribe(namespace)
         active = True
 
         def stop() -> None:
@@ -128,8 +114,15 @@ class AsyncSubscriptionManager:
 
         return stop
 
-    def _ensure_started(self) -> None:
+    def _subscribe(self, namespace: NamespaceRef) -> None:
+        ns_key = (namespace.env, namespace.app)
+        if ns_key in self._namespaces:
+            return
+        self._namespaces.add(ns_key)
         if self._run_task is not None:
+            self._restart.set()
+            if self._call is not None:
+                self._call.cancel()
             return
         self._run_task = asyncio.create_task(self._run(), name="kms-async-watch")
         self._reconcile_task = asyncio.create_task(
@@ -161,42 +154,53 @@ class AsyncSubscriptionManager:
     async def _run(self) -> None:
         attempt = 0
         while not self._closed:
-            self._restart = False
             try:
-                await self._run_stream()
+                # grpc.aio raises CancelledError when we cancel the RPC to
+                # expand the subscription. Collect that as a stream result
+                # so cancellation of this supervisor always wins a race
+                # with a namespace change, including during loop shutdown.
+                result, = await asyncio.gather(self._run_stream(), return_exceptions=True)
             except asyncio.CancelledError:
                 return
-            except Exception as exc:
-                self._client._logf("async watch stream ended: %s", exc)
             if self._closed:
                 return
-            if self._restart:
+            if self._restart.is_set():
                 attempt = 0
                 continue
+            if isinstance(result, asyncio.CancelledError):
+                return
+            if isinstance(result, Exception):
+                self._client._logf("async watch stream ended: %s", result)
             self._state = "reconnecting"
             self._reconnect_count += 1
             self._disconnected_at = _now_ms()
-            delay = max(0.01, random.uniform(0, min(60.0, 2**attempt)))
-            attempt += 1
-            await asyncio.sleep(delay)
+            try:
+                await asyncio.wait_for(self._restart.wait(), timeout=backoff_delay(attempt))
+                attempt = 0
+            except asyncio.TimeoutError:
+                attempt += 1
 
     async def _run_stream(self) -> None:
-        namespaces = sorted(self._namespaces)
+        self._restart.clear()
+        namespaces = self._namespaces.copy()
+        # A cursor for a smaller scope would skip existing values in a new
+        # namespace. Resume only once the expanded snapshot has been applied.
+        cursor = self._last_revision if namespaces == self._snapshot_namespaces else 0
         self._state = "connecting" if self._reconnect_count == 0 else "reconnecting"
         call = self._client._watch_stub.Subscribe(metadata=self._client._auth_metadata())
         self._call = call
-        await call.write(
-            kms_pb2.SubscribeRequest(
-                client_name=self._client._client_name,
-                namespaces=[kms_pb2.NamespaceRef(env=e, app=a) for e, a in namespaces],
-                last_seen_revision=self._last_revision,
-            )
-        )
-        self._state = "connected"
-        self._connected_at = _now_ms()
         try:
+            await call.write(
+                kms_pb2.SubscribeRequest(
+                    client_name=self._client._client_name,
+                    namespaces=[kms_pb2.NamespaceRef(env=e, app=a) for e, a in sorted(namespaces)],
+                    last_seen_revision=cursor,
+                )
+            )
+            self._state = "connected"
+            self._connected_at = _now_ms()
             async for event in call:
-                await self._handle_event(event, set(namespaces), call)
+                await self._handle_event(event, namespaces, call)
         finally:
             self._call = None
 
@@ -221,6 +225,7 @@ class AsyncSubscriptionManager:
                         rk, "", False, 0, revision,
                         change_type="delete", reconcile=True,
                     )
+            self._snapshot_namespaces = stream_namespaces
         elif kind == "change" and (revision == 0 or revision > self._last_revision):
             change = event.change
             rk = _proto_ref_key(change.ref)
@@ -323,6 +328,9 @@ class AsyncSubscriptionManager:
         self._last_reconcile_attempt_at = _now_ms()
         failed = False
         snapshot_revision = self._last_revision
+        # Do not infer deletions for fields registered while the RPCs run.
+        param_keys = _keys_by_namespace(rk for rk, known in self._known.items() if known[1])
+        complete: Set[_NSKey] = set()
         for env, app in tuple(self._namespaces):
             token = ""
             present: Set[_RefKey] = set()
@@ -350,12 +358,15 @@ class AsyncSubscriptionManager:
                 failed = True
                 page_failed = True
             if not page_failed:
-                for rk, (_value, is_present, _revision) in tuple(self._known.items()):
-                    if is_present and rk[:2] == (env, app) and rk not in present:
+                complete.add((env, app))
+                for rk in param_keys.get((env, app), ()):
+                    if rk not in present:
                         self._apply_parameter(
                             rk, "", False, 0, snapshot_revision,
                             change_type="delete", reconcile=True,
                         )
+        # Cover cached and in-flight reads outside _known in one cache scan.
+        self._client._cache.invalidate_parameters_in_namespaces(complete)
         if failed:
             self._reconciliation = "degraded"
             self._last_reconcile_failure_at = _now_ms()

@@ -1,13 +1,64 @@
 from __future__ import annotations
 
-from kms_paramstore import Client
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+
+from kms_paramstore import Client, Page
 from kms_paramstore._gen import kms_pb2
+from kms_paramstore.async_watch import AsyncSubscriptionManager
+from kms_paramstore.cache import Cache
+from kms_paramstore.watch import _SubManager
 from tests.conftest import NS, NS_APP, NS_ENV
 from tests.helpers import wait_until
 
 
 def _client(addr, ttl):
     return Client(addr, namespace=NS, insecure=True, cache_ttl=ttl)
+
+
+@pytest.mark.parametrize("use_async", [False, True])
+def test_reconcile_invalidates_point_reads_only_in_complete_namespaces(use_async):
+    cache = Cache(60)
+    pending = {}
+    for app in ("complete", "capped", "failed", "unwatched"):
+        # Point reads and in-flight RPCs have no corresponding watch records.
+        cache.put_param(f"/prod/{app}/deleted", 0, "current", "stale")
+        pending[app] = cache.begin_parameter_read(f"/prod/{app}/pending")
+
+    def next_token(ns, page_token):
+        if not page_token:
+            return "next"
+        if ns.app == "failed":
+            raise RuntimeError("second page unavailable")
+        return "next" if ns.app == "capped" else ""
+
+    def sync_list(ns, _prefix, page_token):
+        return kms_pb2.ListParametersResponse(next_page_token=next_token(ns, page_token))
+
+    async def async_list(ns, *, page_token):
+        return Page((), next_page_token=next_token(ns, page_token))
+
+    client = SimpleNamespace(
+        _cache=cache, _list_parameters_raw=sync_list, _list_parameters_ref=async_list,
+    )
+    manager = AsyncSubscriptionManager(client) if use_async else _SubManager(client)
+    manager._namespaces.update({("prod", app) for app in ("complete", "capped", "failed")})
+    if use_async:
+        asyncio.run(manager._reconcile_once())
+    else:
+        manager._reconcile()
+
+    for app, token in pending.items():
+        cache.put_param_if_unchanged(token, 0, "", "late")
+        cache.end_read(token)
+        assert cache.get_param(f"/prod/{app}/deleted", 0, "current") == (
+            None if app == "complete" else "stale"
+        )
+        assert cache.get_param(f"/prod/{app}/pending", 0, "") == (
+            None if app == "complete" else "late"
+        )
 
 
 def test_parameter_cache_hit_avoids_refetch(server):

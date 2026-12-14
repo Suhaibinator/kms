@@ -47,6 +47,7 @@ class _Subscription:
     namespaces: List[_NSKey]
     queue: "list"
     cond: threading.Condition
+    last_seen_revision: int
     acked: int = 0
     closed: bool = False
 
@@ -623,7 +624,10 @@ class WatchServicer(kms_pb2_grpc.WatchServiceServicer):
             # namespaces=[] fails loudly here instead of "succeeding" against a
             # lenient fake.
             context.abort(grpc.StatusCode.INVALID_ARGUMENT, "at least one namespace is required")
-        sub = _Subscription(namespaces=namespaces, queue=[], cond=threading.Condition())
+        sub = _Subscription(
+            namespaces=namespaces, queue=[], cond=threading.Condition(),
+            last_seen_revision=reg.last_seen_revision,
+        )
 
         with self.store.lock:
             self.store.subs.append(sub)
@@ -657,8 +661,10 @@ class WatchServicer(kms_pb2_grpc.WatchServiceServicer):
 
         threading.Thread(target=read_acks, daemon=True).start()
 
-        # Initial snapshot.
-        yield kms_pb2.SubscribeEvent(snapshot=kms_pb2.Snapshot(parameters=snap_params), revision=rev)
+        # A current nonzero cursor has nothing to replay. For older cursors
+        # this fake lacks a change log and falls back to a full snapshot.
+        if not reg.last_seen_revision or reg.last_seen_revision != rev:
+            yield kms_pb2.SubscribeEvent(snapshot=kms_pb2.Snapshot(parameters=snap_params), revision=rev)
 
         while True:
             with sub.cond:
