@@ -151,8 +151,40 @@ func TestReadReleaseDefinitionPreservesExplicitSchemaSelectors(t *testing.T) {
 	}
 }
 
+func TestReleaseDefinitionRejectsLossyVersionConversions(t *testing.T) {
+	for _, manifest := range []string{
+		"schema_version: 0.5\n",
+		"schema_version: 18446744073709551616\n",
+		`{"schema_version":1,"entries":[{"version":2.5}]}`,
+		"schema_version: 1\nentries:\n  - version: .nan\n",
+	} {
+		c := &CLI{Stdin: releaseStdinFile(t, manifest)}
+		if definition, err := c.readReleaseDefinition("-"); err == nil {
+			t.Errorf("accepted lossy version selector in %q as %+v", manifest, definition)
+		}
+	}
+}
+
+func TestReadSchemaJSONRequiresASingleDocument(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"type: object\n---\ntype: string\n", ""},
+		{"type: object\n---\n[", ""},
+		{"type: object\n...\n# end\n", `{"type":"object"}`},
+		{"false\n", "false"},
+	} {
+		path := filepath.Join(t.TempDir(), "schema")
+		if err := os.WriteFile(path, []byte(tc.input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		got, err := readSchemaJSON(path)
+		if got != tc.want || (err == nil) != (tc.want != "") {
+			t.Errorf("schema %q yielded %q, %v, want %q", tc.input, got, err, tc.want)
+		}
+	}
+}
+
 func TestReleaseCreateRequestRejectsAmbiguousAndDuplicateEntries(t *testing.T) {
-	schemaVersion := uint64(1)
+	schemaVersion := manifestVersion(1)
 	_, err := releaseCreateRequest(releaseDefinition{
 		Namespace: "prod/app", Name: "runtime", SchemaVersion: &schemaVersion,
 		Entries: []releaseEntryDefinition{

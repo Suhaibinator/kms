@@ -109,20 +109,31 @@ func releaseEntryToJSON(entry *kmsv1.ConfigurationReleaseEntry) releaseEntryJSON
 	}
 }
 
+// yaml.v3 converts floating-point scalars to uint64 by truncating them.
+// A fractional selector could silently select a different pin or schema 0.
+type manifestVersion uint64
+
+func (v *manifestVersion) UnmarshalYAML(node *yaml.Node) error {
+	if node.ShortTag() != "!!int" {
+		return fmt.Errorf("line %d: version must be a non-negative integer", node.Line)
+	}
+	return node.Decode((*uint64)(v))
+}
+
 type releaseDefinition struct {
 	Namespace     string                   `json:"namespace" yaml:"namespace"`
 	Name          string                   `json:"name" yaml:"name"`
-	SchemaVersion *uint64                  `json:"schema_version" yaml:"schema_version"`
+	SchemaVersion *manifestVersion         `json:"schema_version" yaml:"schema_version"`
 	MetadataJSON  string                   `json:"metadata_json,omitempty" yaml:"metadata_json,omitempty"`
 	Entries       []releaseEntryDefinition `json:"entries" yaml:"entries"`
 }
 
 type releaseEntryDefinition struct {
-	Alias   string `json:"alias" yaml:"alias"`
-	Kind    string `json:"kind" yaml:"kind"`
-	Key     string `json:"key" yaml:"key"`
-	Version uint64 `json:"version,omitempty" yaml:"version,omitempty"`
-	Label   string `json:"label,omitempty" yaml:"label,omitempty"`
+	Alias   string          `json:"alias" yaml:"alias"`
+	Kind    string          `json:"kind" yaml:"kind"`
+	Key     string          `json:"key" yaml:"key"`
+	Version manifestVersion `json:"version,omitempty" yaml:"version,omitempty"`
+	Label   string          `json:"label,omitempty" yaml:"label,omitempty"`
 }
 
 // releaseCreateJSON reports a created release: the identity the caller asked
@@ -211,20 +222,28 @@ func (c *CLI) readReleaseDefinition(path string) (releaseDefinition, error) {
 		defer func() { _ = file.Close() }()
 		reader = file
 	}
+	var definition releaseDefinition
+	if err := decodeReleaseDocument(reader, &definition); err != nil {
+		return releaseDefinition{}, err
+	}
+	return definition, nil
+}
+
+// Both release manifests and schemas describe a single immutable resource.
+func decodeReleaseDocument(reader io.Reader, dst any) error {
 	decoder := yaml.NewDecoder(reader)
 	decoder.KnownFields(true)
-	var definition releaseDefinition
-	if err := decoder.Decode(&definition); err != nil {
-		return releaseDefinition{}, err
+	if err := decoder.Decode(dst); err != nil {
+		return err
 	}
 	var extra yaml.Node
 	if err := decoder.Decode(&extra); err != io.EOF {
 		if err == nil {
-			return releaseDefinition{}, errors.New("multiple YAML/JSON documents are not allowed")
+			return errors.New("multiple YAML/JSON documents are not allowed")
 		}
-		return releaseDefinition{}, err
+		return err
 	}
-	return definition, nil
+	return nil
 }
 
 func releaseCreateRequest(definition releaseDefinition) (*kmsv1.CreateReleaseRequest, error) {
@@ -273,12 +292,12 @@ func releaseCreateRequest(definition releaseDefinition) (*kmsv1.CreateReleaseReq
 			ref = &kmsv1.ResourceRef{Namespace: pns, Key: entry.Key}
 		}
 		selectors = append(selectors, &kmsv1.ReleaseEntrySelector{
-			Alias: entry.Alias, Kind: entry.Kind, Ref: ref, Version: entry.Version, Label: entry.Label,
+			Alias: entry.Alias, Kind: entry.Kind, Ref: ref, Version: uint64(entry.Version), Label: entry.Label,
 		})
 	}
 	return &kmsv1.CreateReleaseRequest{
 		Namespace: pns, Name: definition.Name,
-		SchemaVersion: definition.SchemaVersion,
+		SchemaVersion: (*uint64)(definition.SchemaVersion),
 		Entries:       selectors, MetadataJson: definition.MetadataJSON,
 	}, nil
 }
@@ -1158,9 +1177,8 @@ func readSchemaJSON(path string) (string, error) {
 		return string(value), nil
 	}
 	var document any
-	decoder := yaml.NewDecoder(bytes.NewReader(data))
-	if err := decoder.Decode(&document); err != nil {
-		return "", errors.New("schema must be valid JSON or YAML")
+	if err := decodeReleaseDocument(bytes.NewReader(data), &document); err != nil {
+		return "", errors.New("schema must be a single valid JSON or YAML document")
 	}
 	encoded, err := json.Marshal(document, json.Deterministic(true))
 	if err != nil {
