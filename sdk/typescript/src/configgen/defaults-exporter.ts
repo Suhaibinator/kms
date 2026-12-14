@@ -132,17 +132,22 @@ async function writeArtifact(path: string, artifact: string): Promise<void> {
   const directory = dirname(destination);
   await mkdir(directory, { recursive: true, mode: 0o755 });
   const temporary = `${directory}/.kms-defaults-${process.pid}-${randomUUID()}`;
-  let mode = 0o600;
+  let existingMode: number | undefined;
   try {
-    mode = (await stat(destination)).mode & 0o777;
+    existingMode = (await stat(destination)).mode & 0o777;
   } catch (error) {
     if (!isNotFound(error)) throw error;
   }
   let committed = false;
   try {
-    const handle = await open(temporary, "wx", mode);
+    const handle = await open(temporary, "wx", existingMode ?? 0o600);
     try {
       await handle.writeFile(artifact, "utf8");
+      // open applies the process umask. Restore the destination's mode on
+      // the staged file before publishing the replacement.
+      if (existingMode !== undefined && process.platform !== "win32") {
+        await handle.chmod(existingMode);
+      }
       await handle.sync();
     } finally {
       await handle.close();

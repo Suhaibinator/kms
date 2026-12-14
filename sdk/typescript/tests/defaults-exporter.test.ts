@@ -46,16 +46,19 @@ describe("defaults exporter runner", () => {
     });
     if (process.platform !== "win32") {
       expect((await stat(output)).mode & 0o777).toBe(0o600);
-      await chmod(output, 0o640);
-      expect(
-        await runDefaultsExporter(
-          ["--profile=staging", `--output=${output}`],
-          () => ({ runtime: '{"updated":true}' }),
-          (profile, defaults) => artifact(profile, defaults.runtime),
-          { stdout: () => undefined, stderr: () => undefined },
-        ),
-      ).toBe(0);
-      expect((await stat(output)).mode & 0o777).toBe(0o640);
+      // A 0022 umask filters group write at creation, and 0077 also filters group read.
+      for (const mode of [0o640, 0o660]) {
+        await chmod(output, mode);
+        expect(
+          await runDefaultsExporter(
+            ["--profile=staging", `--output=${output}`],
+            () => ({ runtime: JSON.stringify({ mode }) }),
+            (profile, defaults) => artifact(profile, defaults.runtime),
+            { stdout: () => undefined, stderr: () => undefined },
+          ),
+        ).toBe(0);
+        expect((await stat(output)).mode & 0o777).toBe(mode);
+      }
     }
   });
 
