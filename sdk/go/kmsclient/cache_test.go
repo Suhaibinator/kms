@@ -15,7 +15,7 @@ func TestCacheBoundedSize(t *testing.T) {
 
 	const inserts = 1000
 	for i := range inserts {
-		c.putParam("/p/"+strconv.Itoa(i), uint64(i), "", "v")
+		c.putParamLocked("/p/"+strconv.Itoa(i), uint64(i), "", "v")
 	}
 
 	c.mu.Lock()
@@ -37,12 +37,12 @@ func TestCacheEvictionSweepsExpired(t *testing.T) {
 	c.maxEntries = 50
 
 	for i := range 50 {
-		c.putParam("/old/"+strconv.Itoa(i), uint64(i), "", "v")
+		c.putParamLocked("/old/"+strconv.Itoa(i), uint64(i), "", "v")
 	}
 	time.Sleep(40 * time.Millisecond) // let the first batch expire
 
 	for i := range 50 {
-		c.putParam("/new/"+strconv.Itoa(i), uint64(i), "", "v")
+		c.putParamLocked("/new/"+strconv.Itoa(i), uint64(i), "", "v")
 	}
 
 	c.mu.Lock()
@@ -61,8 +61,8 @@ func TestCacheEvictionSweepsExpired(t *testing.T) {
 func TestCacheInvalidateDecrementsCount(t *testing.T) {
 	c := newCache(time.Minute)
 
-	c.putParam("/p", 1, "", "v1")
-	c.putParam("/p", 2, "", "v2")
+	c.putParamLocked("/p", 1, "", "v1")
+	c.putParamLocked("/p", 2, "", "v2")
 	if c.paramCount != 2 {
 		t.Fatalf("count = %d, want 2", c.paramCount)
 	}
@@ -82,4 +82,31 @@ func countEntries(m map[string]map[string]paramEntry) int {
 		n += len(byKey)
 	}
 	return n
+}
+
+func TestCacheTracksOnlyInFlightReadsForInvalidatedPath(t *testing.T) {
+	c := newCache(time.Hour)
+	// Nested fetches model overlapping RPCs without relying on scheduling.
+	_, err := c.loadParam("/a", 0, "", func() (string, error) {
+		return c.loadParam("/a", 0, "previous", func() (string, error) {
+			return c.loadParam("/b", 0, "", func() (string, error) {
+				c.invalidateParam("/a")
+				return "value", nil
+			})
+		})
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.loadParam("/failed", 0, "", func() (string, error) {
+		return "", ErrNotFound
+	}); err != ErrNotFound {
+		t.Fatalf("fetch error = %v, want ErrNotFound", err)
+	}
+	if v, ok := c.getParam("/b", 0, ""); !ok || v != "value" {
+		t.Fatal("unrelated cache fill was discarded")
+	}
+	if c.paramCount != 1 || len(c.pending) != 0 {
+		t.Fatalf("cached %d entries, %d pending, want only /b cached and none pending", c.paramCount, len(c.pending))
+	}
 }

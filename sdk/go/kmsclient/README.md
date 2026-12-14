@@ -199,7 +199,13 @@ defer stop()
 ```
 
 If the store is unreachable the SDK keeps serving last-known values and
-reconnects in the background.
+reconnects in the background. Adding a namespace to an active subscription
+requests a fresh snapshot so the watcher receives existing parameters in
+that namespace. Once the snapshot arrives, reconnects resume by revision.
+
+With `CacheTTL` enabled, a write or watch event invalidates every cached
+version and label for that parameter. A read already in progress can still
+return the old value to its caller, but cannot put it back in the cache.
 
 ## Atomic configuration releases
 

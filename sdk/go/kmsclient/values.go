@@ -274,7 +274,7 @@ func (p *ParameterValue) InitContext(ctx context.Context, client *Client) error 
 		// reach applyUpdate. Storing the unary result first and registering
 		// afterwards would let a delayed read regress a value the stream had
 		// already moved on from.
-		manager.registerParam(r, value, readGeneration, p.applyUpdate, func(known string, present bool) {
+		err := manager.registerParam(r, value, readGeneration, p.applyUpdate, func(known string, present bool) {
 			switch {
 			case present:
 				value = known
@@ -285,6 +285,9 @@ func (p *ParameterValue) InitContext(ctx context.Context, client *Client) error 
 			}
 			storeString(&st.value, value)
 		})
+		if err != nil {
+			return err
+		}
 	} else {
 		storeString(&st.value, value)
 	}

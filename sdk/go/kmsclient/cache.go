@@ -22,6 +22,13 @@ type cache struct {
 	mu         sync.Mutex
 	params     map[string]map[string]paramEntry
 	paramCount int
+	// pending holds one group per path with active reads. Invalidation
+	// detaches the group so its late responses cannot refill the cache.
+	pending map[string]*pendingReads
+}
+
+type pendingReads struct {
+	active int
 }
 
 type paramEntry struct {
@@ -37,6 +44,7 @@ func newCache(ttl time.Duration) *cache {
 		ttl:        ttl,
 		maxEntries: defaultMaxCacheEntries,
 		params:     make(map[string]map[string]paramEntry),
+		pending:    make(map[string]*pendingReads),
 	}
 }
 
@@ -61,12 +69,39 @@ func (c *cache) getParam(path string, version uint64, label string) (string, boo
 	return e.value, true
 }
 
-func (c *cache) putParam(path string, version uint64, label, value string) {
+// loadParam runs fetch outside the cache lock. A read that overlaps a write
+// or watch invalidation can still answer its caller, but cannot cache its
+// potentially stale result. Only paths with in-flight reads need tracking.
+func (c *cache) loadParam(path string, version uint64, label string, fetch func() (string, error)) (string, error) {
 	if c == nil {
-		return
+		return fetch()
 	}
 	c.mu.Lock()
+	group := c.pending[path]
+	if group == nil {
+		group = &pendingReads{}
+		c.pending[path] = group
+	}
+	group.active++
+	c.mu.Unlock()
+
+	value, err := fetch()
+
+	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.pending[path] == group {
+		group.active--
+		if group.active == 0 {
+			delete(c.pending, path)
+		}
+		if err == nil {
+			c.putParamLocked(path, version, label, value)
+		}
+	}
+	return value, err
+}
+
+func (c *cache) putParamLocked(path string, version uint64, label, value string) {
 	byKey := c.params[path]
 	if byKey == nil {
 		byKey = make(map[string]paramEntry)
@@ -127,6 +162,31 @@ func (c *cache) invalidateParam(path string) {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.invalidateParamLocked(path)
+}
+
+// invalidateMatching also covers point reads the watch stream has never
+// observed, including RPCs that have not yet populated the cache.
+func (c *cache) invalidateMatching(matches func(string) bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for path := range c.params {
+		if matches(path) {
+			c.invalidateParamLocked(path)
+		}
+	}
+	for path := range c.pending {
+		if matches(path) {
+			delete(c.pending, path)
+		}
+	}
+}
+
+func (c *cache) invalidateParamLocked(path string) {
+	delete(c.pending, path)
 	if byKey, ok := c.params[path]; ok {
 		c.paramCount -= len(byKey)
 		delete(c.params, path)

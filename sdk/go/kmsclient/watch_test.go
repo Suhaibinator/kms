@@ -980,3 +980,238 @@ func TestLateInitUsesFreshReadAfterOlderStreamState(t *testing.T) {
 		}
 	}
 }
+
+// A namespace watcher does not need a ParameterValue for reconciliation to
+// discover a missed delete. Recreating the key with the same text must then
+// count as a new put.
+func TestReconcileWatchOnlyDeletionAndRecreation(t *testing.T) {
+	c, srv := newTestClient(t, Config{CacheTTL: time.Hour})
+	events := make(chan Event, 4)
+	stop, err := c.Watch(t.Context(), func(ev Event) { events <- ev })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+
+	checkEvent := func(want EventType) {
+		t.Helper()
+		select {
+		case ev := <-events:
+			if ev.Type != want || ev.Key != "billing/rate" || ev.Namespace != testNS {
+				t.Fatalf("got %+v, want %s for billing/rate", ev, want)
+			}
+		case <-time.After(waitTimeout):
+			t.Fatalf("missing %s for billing/rate", want)
+		}
+	}
+
+	srv.SetParameter(testNS, "billing/rate", "42")
+	c.sub.reconcile()
+	checkEvent(EventPut)
+	if value, err := c.GetParameter(t.Context(), "billing/rate"); err != nil || value != "42" {
+		t.Fatalf("prime cache = %q, %v", value, err)
+	}
+
+	srv.RemoveParameter(testNS, "billing/rate")
+	c.sub.reconcile()
+	if _, err := c.GetParameter(t.Context(), "billing/rate"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("read after missed deletion = %v, want ErrNotFound", err)
+	}
+	checkEvent(EventDelete)
+	c.sub.reconcile() // repeated absence must not fire a second delete
+	srv.SetParameter(testNS, "billing/rate", "42")
+	c.sub.reconcile()
+	checkEvent(EventPut)
+}
+
+func TestWatchInvalidatesCacheWithoutValueChange(t *testing.T) {
+	c, srv := newTestClient(t, Config{CacheTTL: time.Hour})
+	m := c.subs()
+	// The current value is unchanged, but a new version moves "previous".
+	m.applyChange(&kmsv1.ParameterChange{Ref: testResource("rate"), ChangeType: "put", Value: "42"}, 1)
+	srv.SetParameter(testNS, "rate", "41")
+	if v, err := c.GetParameter(t.Context(), "rate", WithLabel("previous")); err != nil || v != "41" {
+		t.Fatalf("prime previous = %q, %v", v, err)
+	}
+	srv.SetParameter(testNS, "rate", "42")
+	m.applyChange(&kmsv1.ParameterChange{Ref: testResource("rate"), ChangeType: "put", Value: "42"}, 2)
+	if v, err := c.GetParameter(t.Context(), "rate", WithLabel("previous")); err != nil || v != "42" {
+		t.Errorf("previous after same-value put = %q, %v", v, err)
+	}
+
+	// An ordinary GetParameter can populate the cache before the stream has
+	// observed the key. Its first event may be a delete.
+	srv.SetParameter(testNS, "other", "old")
+	if _, err := c.GetParameter(t.Context(), "other"); err != nil {
+		t.Fatal(err)
+	}
+	srv.RemoveParameter(testNS, "other")
+	m.applyChange(&kmsv1.ParameterChange{Ref: testResource("other"), ChangeType: "delete"}, 3)
+	if _, err := c.GetParameter(t.Context(), "other"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("read after delete = %v, want ErrNotFound", err)
+	}
+}
+
+// The server has already answered the read when a write commits. Simulate the
+// older response reaching the caller after the write invalidates the cache.
+type delayedParameterResponse struct {
+	kmsv1.ParameterServiceClient
+	afterRead func()
+}
+
+func (d delayedParameterResponse) GetParameter(ctx context.Context, req *kmsv1.GetParameterRequest, opts ...grpc.CallOption) (*kmsv1.GetParameterResponse, error) {
+	resp, err := d.ParameterServiceClient.GetParameter(ctx, req, opts...)
+	d.afterRead()
+	return resp, err
+}
+
+func TestLateReadCannotRepopulateInvalidatedCache(t *testing.T) {
+	for _, cause := range []string{"write", "watch"} {
+		t.Run(cause, func(t *testing.T) {
+			c, srv := newTestClient(t, Config{CacheTTL: time.Hour})
+			srv.SetParameter(testNS, "rate", "old")
+			var once sync.Once
+			c.params = delayedParameterResponse{c.params, func() {
+				once.Do(func() {
+					if cause == "write" {
+						if _, err := c.PutParameter(t.Context(), "rate", "new"); err != nil {
+							t.Fatal(err)
+						}
+					} else {
+						srv.SetParameter(testNS, "rate", "new")
+						c.subs().applyChange(&kmsv1.ParameterChange{Ref: testResource("rate"), ChangeType: "put", Value: "new"}, 2)
+					}
+				})
+			}}
+			if v, err := c.GetParameter(t.Context(), "rate"); err != nil || v != "old" {
+				t.Fatalf("overlapping read = %q, %v", v, err)
+			}
+			if v, err := c.GetParameter(t.Context(), "rate"); err != nil || v != "new" {
+				t.Fatalf("read after invalidation = %q, %v", v, err)
+			}
+		})
+	}
+}
+
+func TestExpandedNamespacesRequireSnapshotBeforeResume(t *testing.T) {
+	c, srv := newTestClient(t, Config{})
+	stop, err := c.Watch(t.Context(), func(Event) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stop()
+	first, err := srv.WaitForSubscribe(waitTimeout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.SendHeartbeat(9)
+	if ack, err := first.WaitAck(waitTimeout); err != nil || ack != 9 {
+		t.Fatalf("initial acknowledgement = %d, %v", ack, err)
+	}
+
+	const extra = "staging/billing"
+	events := make(chan Event, 2)
+	stopExtra, err := c.WatchNamespace(t.Context(), extra, func(ev Event) { events <- ev })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stopExtra()
+	next := func(wantRev uint64) *kmsclienttest.Subscription {
+		t.Helper()
+		sub, err := srv.WaitForSubscribe(waitTimeout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !sub.HasNamespace(testNS) || !sub.HasNamespace(extra) || sub.LastSeenRevision != wantRev {
+			t.Fatalf("subscription = %v at %d, want both namespaces at %d", sub.NamespaceStrings(), sub.LastSeenRevision, wantRev)
+		}
+		return sub
+	}
+
+	next(0).Kill() // disconnected before the expanded snapshot arrived
+	expanded := next(0)
+	// No new commits. Replaying after revision 9 would omit this existing key.
+	expanded.PushSnapshot(9, kmsclienttest.Param(extra, "rate", "42", 2))
+	select {
+	case ev := <-events:
+		if ev.Type != EventPut || ev.Namespace != extra || ev.Key != "rate" || ev.Value != "42" {
+			t.Fatalf("snapshot event = %+v", ev)
+		}
+	case <-time.After(waitTimeout):
+		t.Fatal("missing existing parameter in expanded namespace")
+	}
+	expanded.Kill()
+	next(9) // the snapshot now covers both namespaces
+}
+
+func TestReconcileInvalidatesOnlyChangedVersions(t *testing.T) {
+	c, srv := newTestClient(t, Config{CacheTTL: time.Hour})
+	m := c.subs()
+	m.addNamespaceLocked(c.cfgNamespace)
+	srv.SetParameter(testNS, "rate", "42")
+	m.reconcile()
+	if _, err := c.GetParameter(t.Context(), "rate", WithLabel("previous")); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	m.watchers = []*watcher{{ns: c.cfgNamespace, fn: func(Event) { calls.Add(1) }}}
+	m.reconcile()
+	if _, ok := c.cache.getParam("/prod/app/rate", 0, "previous"); !ok {
+		t.Fatal("unchanged poll evicted the cached label")
+	}
+	srv.SetParameter(testNS, "rate", "42") // same text, new version
+	m.reconcile()
+	if _, ok := c.cache.getParam("/prod/app/rate", 0, "previous"); ok {
+		t.Error("missed version change left the cached label intact")
+	}
+	drained := make(chan struct{})
+	c.enqueueCallback("", func() { close(drained) })
+	<-drained
+	if calls.Load() != 0 {
+		t.Fatal("same-value update dispatched a watch event")
+	}
+}
+
+func TestAbsentPointReadsInvalidatedOnlyWithinCompleteScope(t *testing.T) {
+	for _, kind := range []string{"snapshot", "reconcile", "partial"} {
+		t.Run(kind, func(t *testing.T) {
+			c, srv := newTestClient(t, Config{CacheTTL: time.Hour})
+			m := c.subs()
+			m.addNamespaceLocked(c.cfgNamespace)
+			m.streamNamespaces = []namespaceRef{c.cfgNamespace}
+			const other = "/staging/app/cached"
+			for _, path := range []string{"/prod/app/cached", other} {
+				srv.SetParameterPath(path, "old")
+				if _, err := c.GetParameter(t.Context(), path); err != nil {
+					t.Fatal(err)
+				}
+				srv.RemoveParameterPath(path)
+			}
+			srv.SetParameter(testNS, "pending", "old")
+			if kind == "partial" {
+				c.params = &cappedPaginationClient{ParameterServiceClient: c.params}
+			}
+			c.params = delayedParameterResponse{c.params, func() {
+				srv.RemoveParameter(testNS, "pending")
+				if kind == "snapshot" {
+					m.applySnapshot(&kmsv1.Snapshot{}, 9)
+				} else {
+					m.reconcile()
+				}
+			}}
+			if _, err := c.GetParameter(t.Context(), "pending"); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{"/prod/app/cached", "/prod/app/pending", other} {
+				want := path == other || kind == "partial"
+				if _, ok := c.cache.getParam(path, 0, ""); ok != want {
+					t.Errorf("cached %s = %v, want %v", path, ok, want)
+				}
+			}
+			if len(m.known) != 0 {
+				t.Error("point reads created watch state")
+			}
+		})
+	}
+}

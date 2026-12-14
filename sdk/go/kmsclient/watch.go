@@ -67,6 +67,7 @@ const (
 type knownVal struct {
 	value   string
 	present bool
+	version uint64
 	// rev is the stream revision (or reconcile snapshot revision) the value was
 	// last applied at. It fences stale writes: a reconcile read that raced a
 	// newer live event must not regress the key (defect M2).
@@ -113,14 +114,14 @@ type subManager struct {
 	// Subscribe request. A snapshot is authoritative for this set, so it scopes
 	// which absent-but-known keys a snapshot may treat as deleted (defect M3).
 	streamNamespaces []namespaceRef
+	// The stream loop must receive a snapshot for an expanded scope before
+	// it can resume from lastRev, even across failed connection attempts.
+	needsSnapshot bool
 
 	lastRev atomic.Uint64
 
-	stopCh           chan struct{}
-	restartCh        chan struct{}
-	restartRequested atomic.Bool
-	stopOnce         sync.Once
-	wg               sync.WaitGroup
+	restartCh chan struct{}
+	wg        sync.WaitGroup
 
 	reconcileInterval time.Duration
 }
@@ -131,7 +132,6 @@ func newSubManager(c *Client) *subManager {
 		namespaces:        make(map[string]namespaceRef),
 		paramHandlers:     make(map[string][]func(string, bool)),
 		known:             make(map[string]knownVal),
-		stopCh:            make(chan struct{}),
 		restartCh:         make(chan struct{}, 1),
 		reconcileInterval: defaultReconcileInterval,
 	}
@@ -147,8 +147,12 @@ func newSubManager(c *Client) *subManager {
 // fence survives and stream catch-up still notifies previously registered
 // handles. seed publishes under the manager lock before later events can
 // reach the newly registered handler.
-func (m *subManager) registerParam(r ref, initial string, readGeneration uint64, handler func(newVal string, present bool), seed func(value string, present bool)) {
+func (m *subManager) registerParam(r ref, initial string, readGeneration uint64, handler func(newVal string, present bool), seed func(value string, present bool)) error {
 	m.mu.Lock()
+	if err := m.client.rootCtx.Err(); err != nil {
+		m.mu.Unlock()
+		return fmt.Errorf("kmsclient: client closed: %w", err)
+	}
 	changed := m.addNamespaceLocked(r.ns)
 	disp := r.display()
 	kv, known := m.known[disp]
@@ -170,6 +174,7 @@ func (m *subManager) registerParam(r ref, initial string, readGeneration uint64,
 	if wasStarted && changed {
 		m.signalRestart()
 	}
+	return nil
 }
 
 func (m *subManager) paramGeneration(r ref) uint64 {
@@ -179,8 +184,12 @@ func (m *subManager) paramGeneration(r ref) uint64 {
 }
 
 // registerWatcher adds a whole-namespace watcher.
-func (m *subManager) registerWatcher(ns namespaceRef, fn func(Event)) *watcher {
+func (m *subManager) registerWatcher(ns namespaceRef, fn func(Event)) (*watcher, error) {
 	m.mu.Lock()
+	if err := m.client.rootCtx.Err(); err != nil {
+		m.mu.Unlock()
+		return nil, fmt.Errorf("kmsclient: client closed: %w", err)
+	}
 	m.nextWatcherID++
 	w := &watcher{id: m.nextWatcherID, ns: ns, fn: fn}
 	m.watchers = append(m.watchers, w)
@@ -192,7 +201,7 @@ func (m *subManager) registerWatcher(ns namespaceRef, fn func(Event)) *watcher {
 	if wasStarted && changed {
 		m.signalRestart()
 	}
-	return w
+	return w, nil
 }
 
 func (m *subManager) removeWatcher(w *watcher) {
@@ -276,9 +285,16 @@ func (m *subManager) shouldApply(rev uint64) bool {
 	return rev == 0 || rev > m.lastRev.Load()
 }
 
-func (m *subManager) stop() {
-	m.stopOnce.Do(func() { close(m.stopCh) })
-	m.wg.Wait()
+// wait runs after the client cancels rootCtx. Synchronize with the first
+// registration so its WaitGroup.Add completes before Wait. Registrations
+// that take the lock later see the cancellation and cannot start workers.
+func (m *subManager) wait() {
+	m.mu.Lock()
+	started := m.started
+	m.mu.Unlock()
+	if started {
+		m.wg.Wait()
+	}
 }
 
 func (m *subManager) run() {
@@ -286,7 +302,7 @@ func (m *subManager) run() {
 	attempt := 0
 	for {
 		select {
-		case <-m.stopCh:
+		case <-m.client.rootCtx.Done():
 			return
 		default:
 		}
@@ -294,28 +310,29 @@ func (m *subManager) run() {
 		m.drainRestart()
 		streamCtx, cancel := context.WithCancel(m.client.rootCtx)
 		watchDone := make(chan struct{})
+		restart := false
 		go func() {
+			defer close(watchDone)
 			select {
 			case <-m.restartCh:
-				m.restartRequested.Store(true)
+				restart = true
 				cancel()
-			case <-m.stopCh:
-				cancel()
-			case <-watchDone:
+			case <-streamCtx.Done():
 			}
 		}()
 
 		err := m.runStream(streamCtx)
-		close(watchDone)
 		cancel()
+		// Retire the old listener before another stream can need restartCh.
+		<-watchDone
 
 		select {
-		case <-m.stopCh:
+		case <-m.client.rootCtx.Done():
 			return
 		default:
 		}
 
-		if m.restartRequested.Swap(false) {
+		if restart {
 			attempt = 0
 			continue // namespace set changed: reconnect immediately with the union
 		}
@@ -325,9 +342,12 @@ func (m *subManager) run() {
 		m.client.logf("kmsclient: watch stream ended (%v); reconnecting in %s", err, d)
 		t := time.NewTimer(d)
 		select {
-		case <-m.stopCh:
+		case <-m.client.rootCtx.Done():
 			t.Stop()
 			return
+		case <-m.restartCh:
+			t.Stop()
+			attempt = 0
 		case <-t.C:
 		}
 	}
@@ -340,8 +360,19 @@ func (m *subManager) runStream(ctx context.Context) error {
 	}
 	nss := m.snapshotNamespaces()
 	m.mu.Lock()
+	if len(m.streamNamespaces) > 0 && !slices.Equal(m.streamNamespaces, nss) {
+		m.needsSnapshot = true
+	}
 	m.streamNamespaces = nss
 	m.mu.Unlock()
+
+	// A cursor for the previous namespace set skips existing keys in any
+	// newly added namespace. Request the full snapshot without lowering
+	// the local revision used to fence stale writes.
+	resume := m.getRev()
+	if m.needsSnapshot {
+		resume = 0
+	}
 	protoNS := make([]*kmsv1.NamespaceRef, len(nss))
 	for i, n := range nss {
 		protoNS[i] = n.proto()
@@ -349,7 +380,7 @@ func (m *subManager) runStream(ctx context.Context) error {
 	if err := stream.Send(&kmsv1.SubscribeRequest{
 		ClientName:       m.client.clientName,
 		Namespaces:       protoNS,
-		LastSeenRevision: m.getRev(),
+		LastSeenRevision: resume,
 	}); err != nil {
 		return err
 	}
@@ -370,6 +401,7 @@ func (m *subManager) handleEvent(ev *kmsv1.SubscribeEvent, stream kmsv1.WatchSer
 	case *kmsv1.SubscribeEvent_Snapshot:
 		m.applySnapshot(e.Snapshot, rev)
 		m.advanceRev(rev)
+		m.needsSnapshot = false
 	case *kmsv1.SubscribeEvent_Change:
 		if m.shouldApply(rev) {
 			m.applyChange(e.Change, rev)
@@ -390,53 +422,48 @@ func (m *subManager) handleEvent(ev *kmsv1.SubscribeEvent, stream kmsv1.WatchSer
 }
 
 func (m *subManager) applySnapshot(s *kmsv1.Snapshot, rev uint64) {
-	// A snapshot is authoritative for the namespaces this stream subscribed to:
-	// it enumerates every currently-present parameter in those namespaces. We
-	// apply the present values, then treat any previously-known key in a
-	// subscribed namespace that is absent from the snapshot as deleted — a
-	// parameter removed while we were disconnected past the replay window (defect
-	// M3). Keys in other namespaces are never touched.
+	// Use the namespaces sent on this stream. Registrations made after the
+	// request may refer to namespaces that the snapshot does not cover.
+	m.mu.Lock()
+	listed := make(map[namespaceRef]bool, len(m.streamNamespaces))
+	for _, ns := range m.streamNamespaces {
+		listed[ns] = true
+	}
+	knownPaths := m.presentPathsLocked()
+	m.mu.Unlock()
+
 	present := make(map[string]struct{}, len(s.GetParameters()))
 	for _, p := range s.GetParameters() {
 		disp := refFromProto(p.GetRef()).display()
 		present[disp] = struct{}{}
 		m.setValue(disp, p.GetValue(), true, p.GetVersion(), rev, false)
 	}
-	for _, path := range m.absentKnownPaths(present) {
-		m.setValue(path, "", false, 0, rev, false)
-	}
+	m.applyAbsences(knownPaths, present, listed, rev, false)
 }
 
-// absentKnownPaths returns the currently-present known keys in this stream's
-// subscribed namespaces that are missing from present. These were deleted while
-// the snapshot was authoritative.
-func (m *subManager) absentKnownPaths(present map[string]struct{}) []string {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	var out []string
+func (m *subManager) presentPathsLocked() []string {
+	var paths []string
 	for path, kv := range m.known {
-		if !kv.present {
-			continue
+		if kv.present {
+			paths = append(paths, path)
 		}
-		if _, ok := present[path]; ok {
-			continue
-		}
-		if !m.pathInScopeLocked(path) {
-			continue
-		}
-		out = append(out, path)
 	}
-	return out
+	return paths
 }
 
-// pathInScopeLocked reports whether the display key belongs to a namespace sent
-// on the current stream's Subscribe request. Scoping to the request (rather than
-// the live namespace set) avoids treating a key in a namespace subscribed after
-// the request was sent — and thus legitimately absent from the resulting
-// snapshot — as deleted.
-func (m *subManager) pathInScopeLocked(path string) bool {
-	ns := refOf(path).ns
-	return slices.Contains(m.streamNamespaces, ns)
+// Only a complete namespace listing can establish absence. Invalidate point
+// reads independently so they do not manufacture tombstones or watch events.
+func (m *subManager) applyAbsences(knownPaths []string, present map[string]struct{}, listed map[namespaceRef]bool, rev uint64, reconcile bool) {
+	absent := func(path string) bool {
+		_, found := present[path]
+		return !found && listed[refOf(path).ns]
+	}
+	m.client.cache.invalidateMatching(absent)
+	for _, path := range knownPaths {
+		if absent(path) {
+			m.setValue(path, "", false, 0, rev, reconcile)
+		}
+	}
 }
 
 func (m *subManager) applyChange(c *kmsv1.ParameterChange, rev uint64) {
@@ -464,9 +491,8 @@ func (m *subManager) applySecretChange(c *kmsv1.SecretMetadataChange, rev uint64
 	}
 }
 
-// setValue applies value for path, updating known state, parameter handlers,
-// the read cache, and the namespace's watchers — but only when the value
-// actually changed, which keeps event delivery idempotent for callers.
+// setValue applies value for path, invalidating the read cache and updating
+// known state. Watchers only receive notifications for actual value changes.
 //
 // rev fences stale writes. For a live event (reconcile=false) rev is the stream
 // revision and the write applies only if it is strictly newer than the key's
@@ -486,7 +512,7 @@ func (m *subManager) setValue(path, value string, present bool, version, rev uin
 	var changed bool
 	if present {
 		changed = !had || prev.value != value || !prev.present
-		m.known[path] = knownVal{value: value, present: true, rev: newRev, generation: prev.generation + 1}
+		m.known[path] = knownVal{value: value, present: true, version: version, rev: newRev, generation: prev.generation + 1}
 	} else {
 		changed = had && prev.present
 		// Preserve a revisioned tombstone. Removing the entry would discard the
@@ -500,11 +526,15 @@ func (m *subManager) setValue(path, value string, present bool, version, rev uin
 	watchers := m.matchingWatchersLocked(r.ns)
 	m.mu.Unlock()
 
+	// A new version with identical text can still move labels. A delete
+	// can also be the first event for a key already read through the cache.
+	if changed || !reconcile || prev.version != version {
+		m.client.cache.invalidateParam(path)
+	}
 	if !changed {
 		return
 	}
 
-	m.client.cache.invalidateParam(path)
 	for _, h := range handlers {
 		h(value, present)
 	}
@@ -560,7 +590,7 @@ func (m *subManager) reconcileLoop() {
 	defer t.Stop()
 	for {
 		select {
-		case <-m.stopCh:
+		case <-m.client.rootCtx.Done():
 			return
 		case <-t.C:
 			m.reconcile()
@@ -577,10 +607,7 @@ func (m *subManager) reconcile() {
 	for _, n := range m.namespaces {
 		nsList = append(nsList, n)
 	}
-	paramPaths := make([]string, 0, len(m.paramHandlers))
-	for p := range m.paramHandlers {
-		paramPaths = append(paramPaths, p)
-	}
+	knownPaths := m.presentPathsLocked()
 	m.mu.Unlock()
 
 	// Capture the snapshot revision before issuing any read. Every value we fetch
@@ -593,23 +620,11 @@ func (m *subManager) reconcile() {
 	defer cancel()
 
 	present := make(map[string]struct{})
-	listed := make(map[string]bool) // namespace string -> fully enumerated
+	listed := make(map[namespaceRef]bool, len(nsList))
 	for _, ns := range nsList {
-		listed[ns.String()] = m.reconcileNamespace(ctx, ns, snapRev, present)
+		listed[ns] = m.reconcileNamespace(ctx, ns, snapRev, present)
 	}
-
-	// A registered hot-reload parameter absent from its (fully listed) namespace
-	// was deleted while the stream missed the event: revert it (defect M3). If
-	// the namespace could not be listed, keep the last-known value.
-	for _, p := range paramPaths {
-		if _, ok := present[p]; ok {
-			continue
-		}
-		if !listed[refOf(p).ns.String()] {
-			continue
-		}
-		m.setValue(p, "", false, 0, snapRev, true)
-	}
+	m.applyAbsences(knownPaths, present, listed, snapRev, true)
 }
 
 // reconcileNamespace lists every parameter in ns (empty key prefix) and applies
@@ -677,7 +692,11 @@ func (c *Client) watchNamespace(ctx context.Context, ns namespaceRef, fn func(Ev
 	if fn == nil {
 		return nil, errors.New("kmsclient: Watch requires a non-nil callback")
 	}
-	w := c.subs().registerWatcher(ns, fn)
+	manager := c.subs()
+	w, err := manager.registerWatcher(ns, fn)
+	if err != nil {
+		return nil, err
+	}
 	// done is closed by stop() so the ctx-watcher goroutine below always exits,
 	// even when ctx is non-cancelable (e.g. context.Background()) and the caller
 	// unregisters via stop() rather than context cancellation (defect L3).
@@ -686,7 +705,7 @@ func (c *Client) watchNamespace(ctx context.Context, ns namespaceRef, fn func(Ev
 	stop := func() {
 		once.Do(func() {
 			close(done)
-			c.subs().removeWatcher(w)
+			manager.removeWatcher(w)
 		})
 	}
 	if ctx != nil {
