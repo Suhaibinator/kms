@@ -119,6 +119,31 @@ afterEach(() => {
 });
 
 describe("identity onboarding", () => {
+  it("restores the previous credential choices when External CA is unchecked", async () => {
+    mocks.namespaces = [namespace(["mtls", "token"])];
+    vi.spyOn(api, "externalMTLS").mockResolvedValue({ revision: "", anchors: [] });
+    const dialog = await openWizard();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Application identity name" }), {
+      target: { value: "billing-api" },
+    });
+    await selectApplication(dialog);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Continue to authentication" }));
+    const mtls = screen.getByRole("checkbox", { name: /mTLS client certificate/ });
+    const token = screen.getByRole("checkbox", { name: /Bearer token/ });
+    const external = screen.getByRole("checkbox", { name: /External CA/ });
+    for (const withToken of [false, true]) {
+      if (withToken) fireEvent.click(token);
+      fireEvent.click(external);
+      await screen.findByText("Pending mapping");
+      expect(mtls).not.toBeChecked();
+      expect(token).not.toBeChecked();
+      fireEvent.click(external);
+      expect(mtls).toBeChecked();
+      expect(token).toHaveAttribute("aria-checked", String(withToken));
+      expect(screen.getByRole("button", { name: "Create application credentials" })).toBeEnabled();
+    }
+  });
+
   it("registers an external client, checks its exact mapping and verifies from the workload", async () => {
     mocks.namespaces = [namespace(["mtls", "token"])];
     const status = vi.spyOn(api, "externalMTLS").mockResolvedValue({

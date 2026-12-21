@@ -85,10 +85,14 @@ export function ExternalMappings({ trust, name }: { trust: Trust; name?: string 
         </div>
       ) : null}
       {status && !status.error && !anchors.length ? (
-        <p>
-          No workload CAs configured. Set <code>security.external_mtls_file</code> on the KMS server
-          to load a trust file.
-        </p>
+        status.revision ? (
+          <p>Trust file loaded with no workload CAs. External mTLS is inactive.</p>
+        ) : (
+          <p>
+            No workload CAs configured. Set <code>security.external_mtls_file</code> on the KMS
+            server to load a trust file.
+          </p>
+        )
       ) : null}
       {relevant.map((anchor) => (
         <div className="certificate-role" key={anchor.name}>
@@ -235,7 +239,8 @@ export function ExternalSetup({
             <Link href="/audit?event_type=auth.failure">authentication audit</Link>.
           </p>
           <p className="faint">
-            After renewal, reload both files and rebuild the client connection or restart the pod
+            Reconnect the workload after changing a mapping or lifting a denial, even if the
+            previous login failed. After renewal, reload both files and reconnect or restart the pod
             before expiry.
           </p>
         </div>
@@ -285,9 +290,11 @@ export function ExternalSetup({
             </p>
           ) : null}
           <p className="faint mt-3 text-sm">
-            The deployment administrator adds the mapping to the trust file, runs{" "}
-            <code>parameter-store config validate</code> with the server settings, then reloads KMS
-            with <code>SIGHUP</code>. The console only previews these changes.
+            The console only previews changes. Ask the deployment administrator to update the trust
+            file, run <code>parameter-store config validate</code> with the server settings and
+            reload with <code>SIGHUP</code>. Only the server checks for conflicts with the built-in
+            CA and verifies that all CA names fit in the TLS handshake. Refresh mappings to confirm
+            the new revision and check for errors.
           </p>
         </div>
       )}

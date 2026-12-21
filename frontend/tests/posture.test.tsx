@@ -117,6 +117,8 @@ describe("security posture", () => {
     status.mockResolvedValue({ revision: "rev2", anchors: [] });
     fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
     await screen.findByText("rev2");
+    expect(screen.getByText(/Trust file loaded with no workload CAs/)).toBeVisible();
+    expect(screen.queryByText("security.external_mtls_file")).toBeNull();
     expect(screen.queryByText("staging")).toBeNull();
     expect(screen.queryByRole("link", { name: "worker" })).toBeNull();
   });
@@ -125,6 +127,7 @@ describe("security posture", () => {
     render(<PosturePage />);
 
     await screen.findByText("kek-2026-01");
+    expect(screen.getByText("security.external_mtls_file")).toBeVisible();
     expect(screen.getByText("2 generations")).toBeVisible();
     expect(screen.getByText("current")).toBeVisible();
     expect(screen.getByText("client cert required")).toBeVisible();

@@ -89,6 +89,9 @@ parameter-store admin identity create billing-api --namespace prod/billing --aut
 existing client, review all its grants and configured mappings first, then
 run `parameter-store admin identity external-mtls billing-api enable`.
 Existing local credentials stay valid. Admin identities cannot opt in.
+Only an administrator can add a KMS-issued certificate to an opted-in
+client. A client using external mTLS cannot issue KMS certificates, even
+with a delegated `admin:identity:cert` grant.
 
 ## Load a trust profile
 
@@ -127,8 +130,13 @@ anchors:
   unique in its profile. KMS never creates missing identities automatically.
 
 Publish file changes atomically and wait for any mounted volumes to update.
-Validate with the same settings as the server. For a systemd deployment,
-run this on the host. Reload only if validation succeeds.
+Run the offline check with the same settings as the server. It validates
+the profiles, mappings, bundles and advertised names of the configured CAs.
+Only the server can check for conflicts with its built-in CA and count that
+CA toward the 60 KiB limit on encoded CA names. A conflict disables the
+affected profile. Exceeding the combined limit disables external trust.
+
+For a systemd deployment, run this on the host.
 
 ```sh
 parameter-store config validate --config /etc/parameter-store/config.yaml &&
@@ -138,9 +146,9 @@ parameter-store config validate --config /etc/parameter-store/config.yaml &&
 For other deployments, send `SIGHUP` to the KMS process after validation.
 Use `parameter-store config show` with the same config and environment to
 check which source supplies each path. In the admin shell, run
-`parameter-store admin external-mtls status`. Check the revision, profile
-and mapping, and resolve any reported errors. A configured mapping alone
-does not prove the workload can connect.
+`parameter-store admin external-mtls status` after each reload. Verify the
+expected revision, profile and mapping, and resolve any reported errors
+before switching workloads.
 
 ## Verify from the pilot pod
 
@@ -215,8 +223,18 @@ no longer authenticate. See [trust-manager's rollover guidance](https://cert-man
 | Change | Established connections | New connections, including resumed TLS |
 |---|---|---|
 | Edit or remove a mapping | Keep their original identity while eligible | Apply the current mapping |
+| Add a missing mapping, lift a denial or increase the lifetime limit | A refusal under the handshake rules persists until reconnect | Apply the updated rules |
 | Remove client opt-in or disable the identity | Fail the next request or stream check | Refused |
 | Deny a certificate or URI, withdraw a root or disable a profile | Fail the next request or stream check | Refused |
+
+**Reconnect after fixing a refusal.** KMS selects rules during the TLS
+handshake, even if the first request fails. Retrying an RPC on the same
+gRPC channel or HTTP/2 connection can keep returning `Unauthenticated`.
+Reopen the channel or connection and confirm the identity with `whoami`.
+
+If the main configuration or serving keypair fails to reload, KMS still
+reads the **previously active trust file path** with the last accepted TLS
+material. Put emergency denials in that file and verify the active revision.
 
 To revoke external access for a single client, run
 `parameter-store admin identity external-mtls billing-api disable` as an
@@ -249,9 +267,20 @@ parameter-store audit list --event auth.failure --since 1h --output json
 
 Registration and opt-in changes are audited as `identity.write`. Reloads
 record a system actor and the trust revision. Keep deployment records to
-identify the person changing files. Successful external admissions require
-durable audit storage even with general auditing off. Plan for one event per
-authenticated request and review [audit retention](operations.md#audit-retention-and-archive).
+identify the person changing files. The first successful authentication on
+each connection, including a resumed TLS session, requires a durable
+`auth.success` record even with general auditing off. An audit outage
+returns the same authentication error as a refusal. Existing authenticated
+connections continue to check live access on each request. Operations with
+their own audit requirements still enforce them.
+
+KMS counts every rejected credential. It limits `auth.failure` writes for
+TLS certificate verification and external authentication to 10 per minute
+per source IP (burst 20) and 120 per minute per server (burst 40). Both
+listeners share these budgets. Monitor
+`kms_ratelimit_refusals_total{limiter="external_mtls_refusal_audit"}` for
+suppressed rows and review [audit retention](operations.md#audit-retention-and-archive).
+
 The last successful authentication shown in status resets on restart.
 Check for the expected revision and any `error` fields in status even when
 the command itself succeeds. If KMS cannot audit a trust update it disables
@@ -262,7 +291,7 @@ external trust. Restore audit storage, then validate and reload again.
 | TLS refusal | Check server name, server CA, workload chain and validity. A TLS verification failure has unverified claims and unknown identity and anchor. Some clients send no certificate if they cannot find a matching chain. |
 | `Unauthenticated` | Compare the exact URI, anchor, lifetime, opt-in, deny rules and client status. Clear token settings. Inspect `auth.failure` for the reason. |
 | `PermissionDenied` | Check namespace methods, policy and home namespace. An `auth.success` confirms identity only. |
-| Profile error | Fix the indicated field or PEM file. An invalid profile loses access. An unreadable or ambiguous document disables all external access. Validate, reload and check status again. |
+| Profile error | Fix the indicated field or PEM file. An invalid name appears as `anchors[i]`. Duplicate names disable every profile with that name. Other independent profiles stay active. An unreadable or structurally invalid document disables all external access. Validate, reload and check status again. |
 
 ## Rollback
 

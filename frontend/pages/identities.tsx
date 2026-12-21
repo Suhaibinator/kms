@@ -286,8 +286,10 @@ export default function IdentitiesPage() {
   const [name, setName] = useState("");
   const [identityMode, setIdentityMode] = useState<IdentityMode>("application");
   const [bindNs, setBindNs] = useState<NamespaceSelection>(NO_NS);
-  const [methods, setMethods] = useState<AuthMethod[]>(["mtls"]);
+  const [localMethods, setLocalMethods] = useState<AuthMethod[]>(["mtls"]);
   const [external, setExternal] = useState(false);
+  // Preserve local choices while external authentication suppresses issuance.
+  const methods: AuthMethod[] = external ? [] : localMethods;
   const [externalTarget, setExternalTarget] = useState<Identity | null>(null);
   const [externalStep, setExternalStep] = useState<"manage" | "map" | "verify">("manage");
   const [confirmDisable, setConfirmDisable] = useState(false);
@@ -486,7 +488,7 @@ export default function IdentitiesPage() {
         : accepted.includes("mtls")
           ? "mtls"
           : accepted[0];
-    setMethods(method ? [method] : []);
+    setLocalMethods(method ? [method] : []);
     setCertDays(String(DEFAULT_CERT_DAYS));
     wizardErrors.reset();
     setCreateStep(1);
@@ -534,7 +536,7 @@ export default function IdentitiesPage() {
     setIdentityMode(mode);
     setExternal(false);
     setBindNs(NO_NS);
-    setMethods(mode === "admin" ? ["token"] : ["mtls"]);
+    setLocalMethods(mode === "admin" ? ["token"] : ["mtls"]);
   }
 
   function toggleMethod(method: AuthMethod, on: boolean) {
@@ -546,7 +548,7 @@ export default function IdentitiesPage() {
     const set = new Set(methods);
     if (on) set.add(method);
     else set.delete(method);
-    setMethods([...set]);
+    setLocalMethods([...set]);
   }
 
   function continueToAuthentication() {
@@ -1367,16 +1369,13 @@ export default function IdentitiesPage() {
                         id="new-external"
                         checked={external}
                         disabled={saving || (!externalAllowed && !external)}
-                        onCheckedChange={(checked) => {
-                          setExternal(checked);
-                          setMethods([]);
-                        }}
+                        onCheckedChange={setExternal}
                       />
                       <label htmlFor="new-external">
                         <strong>External CA</strong>
                         <span className="faint text-sm">
                           {externalAllowed
-                            ? "Use a workload certificate from cert-manager or another configured CA. Choosing this clears the other methods. KMS issues no credentials."
+                            ? "Use a workload certificate from cert-manager or another configured CA. KMS issues no credentials. Uncheck to restore your previous choices."
                             : "The bound namespace must accept mTLS to use a workload certificate."}
                         </span>
                       </label>
