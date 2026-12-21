@@ -2,6 +2,7 @@ package cli
 
 import (
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -138,7 +139,8 @@ func TestConfigValidateExternalMTLS(t *testing.T) {
 		body      string
 		wantError string
 	}{
-		{"missing file", "", "cannot open file"},
+		// Exercise path quoting even on systems where backslashes are literal.
+		{`missing\file`, "", "cannot open file"},
 		{"bad document", "anchors: [", "anchors list"},
 		{"missing root", strings.Replace(valid, "workloads.pem", "missing.pem", 1), "anchor cluster-prod: roots_file"},
 		{"invalid URI", strings.Replace(valid, "spiffe://example.org/ns/billing/sa/api", "kms://identity/admin", 1), "anchor cluster-prod: mappings[0].uri"},
@@ -161,7 +163,7 @@ func TestConfigValidateExternalMTLS(t *testing.T) {
 			if code != exitError || c.stdout() != "" {
 				t.Fatalf("expected external trust validation failure for %s: exit %d, stdout=%s, stderr=%s", path, code, c.stdout(), c.stderr())
 			}
-			for _, want := range []string{"security.external_mtls_file", path, tc.wantError} {
+			for _, want := range []string{"security.external_mtls_file", strconv.Quote(path), tc.wantError} {
 				if !strings.Contains(c.stderr(), want) {
 					t.Errorf("missing %q in error: %s", want, c.stderr())
 				}
