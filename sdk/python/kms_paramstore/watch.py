@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Callable, Dict, Iterable, List, Optional, Set,
 from . import errors
 from ._gen import kms_pb2
 from ._refs import NamespaceRef, Ref
+from ._renewal import channel_epoch
 
 if TYPE_CHECKING:
     from .client import Client
@@ -302,12 +303,13 @@ class _SubManager:
         attempt = 0
         while not self._stop_event.is_set():
             self._restart_event.clear()
+            epoch = channel_epoch(self._client)
             err = self._run_stream()
             if self._stop_event.is_set():
                 return
-            if self._restart_event.is_set():
+            if self._restart_event.is_set() or epoch != channel_epoch(self._client):
                 attempt = 0
-                continue  # namespace set changed: reconnect immediately
+                continue  # namespace set or credentials changed
             delay = backoff_delay(attempt)
             attempt += 1
             self._log("watch stream ended (%s); reconnecting in %.2fs", err, delay)

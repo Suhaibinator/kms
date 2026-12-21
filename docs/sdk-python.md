@@ -125,7 +125,7 @@ or constructed and closed manually. `Client.__init__` parameters
 | `endpoint` | `host:port` of the server's gRPC listener. Required unless `channel` is supplied. First positional argument. |
 | `token` | Per-client identity token, sent as `authorization: Bearer <token>` on every RPC. **Optional** and keyword-only — an mTLS client certificate authenticates on its own, and a dev server may need no credential at all. |
 | `namespace` | The client's namespace as `"env/app"`. Keyword-only, `None` by default. When `None`, the namespace is discovered from the identity via `WhoAmI` on first use. A malformed string fails fast with `ConfigError` at construction. |
-| `tls` | A `grpc.ChannelCredentials` built by the SDK TLS helpers. When omitted, the client requires either `insecure=True` or a pre-built `channel`. |
+| `tls` | A `grpc.ChannelCredentials` or [automatically renewed mTLS credentials](#tls--mtls) from `mtls_from_files`. When omitted, the client requires either `insecure=True` or a pre-built `channel`. |
 | `insecure` | Explicitly opts into a cleartext channel for local development. Defaults to `False` and is mutually exclusive with `tls`; never enable it across an untrusted network. |
 | `cache_ttl` | Seconds to cache `get_parameter` reads; `0` (default) disables caching. Secret plaintext is never cached. Parameter entries are invalidated by writes and watch events. |
 | `cache_max_entries` | Maximum entries retained by the bounded parameter cache. Defaults to 4096. |
@@ -181,9 +181,9 @@ me.auth_method   # "mtls" | "token" | ""
 for this connection. It is callable by any authenticated identity (no policy
 check) and is the SDK's namespace-discovery mechanism. `WhoAmI`
 (`kms_paramstore/client.py`) is a small dataclass with the fields shown
-above. Discovery happens at most once per client: the result is cached for
-the client's lifetime, and an explicitly configured `namespace=` skips the
-call entirely.
+above. The SDK caches the discovered namespace for the client's lifetime.
+An explicitly configured `namespace=` skips discovery. Automatic mTLS renewal
+separately calls `WhoAmI` to verify each new connection before using it.
 
 ## Direct reads
 
@@ -352,19 +352,41 @@ hostile peer cannot reflect credential material into an exception.
 ## TLS / mTLS
 
 For [external mTLS](external-mtls.md), use the mounted workload certificate
-and key with the KMS server CA. After renewal, call `mtls_from_files` again
-and [replace the client and channel](external-mtls.md#renew-the-workload-certificate).
+and key with the KMS server CA. If a workload issuer renews the files, set
+`reload_interval` in seconds so the SDK picks up replacements automatically.
 
 ```python
-from kms_paramstore import Client, tls_from_files, mtls_from_files
+from kms_paramstore import Client, mtls_from_files
 
-# Recommended: cert-only mutual TLS, identity + namespace derived from the cert.
-client = Client("host:8443",
-                tls=mtls_from_files("app.crt", "app.key", "server-ca.crt"))
-
-# Server-authenticated TLS:
-client = Client("host:8443", token="...", tls=tls_from_files("server-ca.crt"))
+tls = mtls_from_files(
+    "/var/run/workload/tls.crt",
+    "/var/run/workload/tls.key",
+    "/etc/kms/server-ca.crt",
+    reload_interval=30.0,
+    expected_identity="billing-api",
+)
+with Client("host:8443", tls=tls) as client:
+    print(client.who_am_i().identity)
 ```
+
+Both `Client` and `AsyncClient` support this option. Omit `token` when using
+renewal. The SDK verifies the initial mTLS connection with `WhoAmI` before
+dispatching application RPCs. `expected_identity` optionally requires a specific
+KMS client name on first use. Invalid files raise `ConfigError`, and a failed
+initial probe raises `UnauthenticatedError` during construction or when entering
+the async context or making the first async call.
+
+The SDK reopens all three paths, including symlinks in projected volumes. When
+their contents change it verifies a fresh connection for the same KMS client
+and namespace. An incomplete file update or failed probe leaves the current
+channel in use and logs a warning while polling continues. Choose an interval
+well within the issuer's renewal window so there is time to retry before expiry.
+During a successful switch, in-flight calls finish without replay, parameter
+watches resume from their cursors, and release watches reconnect with the
+same session. Use a context manager or close the client to stop polling.
+
+Without `reload_interval`, file helpers read once. Replace the client after
+renewal when using fixed credentials.
 
 `tls=` accepts a `grpc.ChannelCredentials` built with `tls_from_files(ca_cert)`
 (server-only TLS), `mtls_from_files(client_cert, client_key, ca_cert)`

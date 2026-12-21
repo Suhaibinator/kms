@@ -11,6 +11,7 @@ from pathlib import Path
 @dataclass(frozen=True)
 class TestTLSMaterial:
     ca_cert: Path
+    ca_key: Path
     wrong_ca_cert: Path
     server_cert: Path
     server_key: Path
@@ -149,7 +150,35 @@ authorityKeyIdentifier = keyid,issuer
 
     return TestTLSMaterial(
         ca_cert=ca_cert,
+        ca_key=ca_key,
         wrong_ca_cert=wrong_ca_cert,
         server_cert=server_cert,
         server_key=server_key,
+    )
+
+
+def issue_workload_pair(material: TestTLSMaterial, directory: Path, serial: int) -> None:
+    """Write a short-lived, client-auth-only pair into a projected-volume generation."""
+    openssl = shutil.which("openssl")
+    if openssl is None:
+        raise RuntimeError("OpenSSL is required for the Python TLS integration test")
+    directory.mkdir()
+    csr = directory / "client.csr"
+    extensions = directory / "client-ext.cnf"
+    extensions.write_text(
+        "basicConstraints = critical, CA:false\n"
+        "keyUsage = critical, digitalSignature\n"
+        "extendedKeyUsage = clientAuth\n"
+        "subjectAltName = URI:spiffe://example.org/ns/app/sa/api\n",
+        encoding="ascii",
+    )
+    _run_openssl(
+        openssl, "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-subj", "/CN=workload", "-keyout", str(directory / "tls.key"),
+        "-out", str(csr),
+    )
+    _run_openssl(
+        openssl, "x509", "-req", "-in", str(csr), "-CA", str(material.ca_cert),
+        "-CAkey", str(material.ca_key), "-set_serial", str(serial), "-days", "1",
+        "-sha256", "-extfile", str(extensions), "-out", str(directory / "tls.crt"),
     )

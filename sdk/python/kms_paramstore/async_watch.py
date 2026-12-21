@@ -9,6 +9,7 @@ from typing import Awaitable, Callable, Dict, Optional, Set, Tuple, Union
 
 from ._gen import kms_pb2
 from ._refs import NamespaceRef, Ref
+from ._renewal import channel_epoch
 from .watch import Event, EventType, WatchStatus, _keys_by_namespace, backoff_delay
 
 AsyncWatchCallback = Callable[[Event], Union[object, Awaitable[object]]]
@@ -154,6 +155,7 @@ class AsyncSubscriptionManager:
     async def _run(self) -> None:
         attempt = 0
         while not self._closed:
+            epoch = channel_epoch(self._client)
             try:
                 # grpc.aio raises CancelledError when we cancel the RPC to
                 # expand the subscription. Collect that as a stream result
@@ -166,6 +168,11 @@ class AsyncSubscriptionManager:
                 return
             if self._restart.is_set():
                 attempt = 0
+                continue
+            if epoch != channel_epoch(self._client):
+                attempt = 0
+                self._reconnect_count += 1
+                self._disconnected_at = _now_ms()
                 continue
             if isinstance(result, asyncio.CancelledError):
                 return
