@@ -801,12 +801,7 @@ export type ValuesState = "empty" | "incomplete" | "complete";
 export type ReleaseState = "none" | "active" | "drift" | "blocked";
 
 export type RolloutState =
-  | "no_subscribers"
-  | "applied"
-  | "rolling"
-  | "degraded"
-  | "unknown"
-  | "pinned";
+  "no_subscribers" | "applied" | "rolling" | "degraded" | "unknown" | "pinned";
 
 export type FindingCode =
   | "no_environments"
@@ -1044,11 +1039,7 @@ export interface ShipPreview {
 }
 
 export type ShipStatus =
-  | "preview"
-  | "activated"
-  | "rejected"
-  | "release_created_not_activated"
-  | "conflict";
+  "preview" | "activated" | "rejected" | "release_created_not_activated" | "conflict";
 
 export interface ShipResult {
   // 200 for every "we evaluated it" outcome; the status says what happened.

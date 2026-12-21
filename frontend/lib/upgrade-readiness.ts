@@ -85,8 +85,7 @@ export const CAUSE_COPY: Record<IssueCause, string> = {
 };
 
 export type SchemaValue =
-  | { ok: true; value: unknown }
-  | { ok: false; reason: "unparsable" | "unchecked" };
+  { ok: true; value: unknown } | { ok: false; reason: "unparsable" | "unchecked" };
 
 // Go's strconv.ParseBool true spellings; `validateParameterValue` has already
 // rejected anything outside the full literal set.
