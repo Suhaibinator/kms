@@ -4,6 +4,7 @@ import {
   type SecretMetadataChange,
   type Snapshot,
   type SubscribeEvent,
+  type SubscribeRequest,
   WatchServiceService,
 } from "./generated/kms.js";
 import type { Page, Parameter } from "./models.js";
@@ -16,7 +17,8 @@ import {
   type ResourceRef,
   refOf,
 } from "./refs.js";
-import type { RpcTransport } from "./transport.js";
+import type { DuplexRpc, RpcTransport } from "./transport.js";
+import type { ReloadingTransport } from "./reloading-transport.js";
 
 const DEFAULT_RECONCILE_INTERVAL_MS = 5 * 60_000;
 const MAX_RECONCILE_PAGES = 100;
@@ -87,7 +89,7 @@ interface WatchHost {
   readonly clientName: string;
   readonly timeoutMs: number;
   readonly logger: { warn(message: string): void };
-  _watchTransport(): RpcTransport;
+  _watchTransport(): RpcTransport | ReloadingTransport;
   _metadata(): Readonly<Record<string, string>>;
   _rootSignal(): AbortSignal;
   _cache(): {
@@ -379,6 +381,11 @@ export class SubscriptionManager {
     this.#backoffController?.abort(new DOMException("KMS namespace set changed", "AbortError"));
   }
 
+  /** Resume a planned TLS handover immediately without logging a stream failure. */
+  transportRenewed(): void {
+    if (this.#started && !this.#stopped) this.#restart();
+  }
+
   async #run(): Promise<void> {
     let attempt = 0;
     while (!this.#controller.signal.aborted) {
@@ -427,11 +434,12 @@ export class SubscriptionManager {
     const controller = new AbortController();
     this.#sessionController = controller;
     const signal = AbortSignal.any([this.#controller.signal, controller.signal]);
-    const stream = this.#host._watchTransport().bidi(WatchServiceService.subscribe, {
-      metadata: this.#host._metadata(),
-      signal,
-    });
+    let stream: DuplexRpc<SubscribeRequest, SubscribeEvent> | undefined;
     try {
+      stream = await this.#host._watchTransport().bidi(WatchServiceService.subscribe, {
+        metadata: this.#host._metadata(),
+        signal,
+      });
       const namespaceGeneration = this.#namespaceGeneration;
       const requestFullSnapshot = namespaceGeneration > this.#snapshotGeneration;
       await stream.send({
@@ -452,7 +460,7 @@ export class SubscriptionManager {
       }
       throw new Error("watch stream ended");
     } finally {
-      stream.cancel();
+      stream?.cancel();
       if (this.#sessionController === controller) this.#sessionController = undefined;
     }
   }

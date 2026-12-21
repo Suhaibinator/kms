@@ -73,6 +73,14 @@ try {
 }
 ```
 
+If an external issuer renews your workload certificate on disk, pass
+`{ reloadIntervalMs: 30_000 }` as the fourth argument to `mtlsFromFiles`.
+The client follows projected file updates, checks the new connection with
+`WhoAmI`, and moves watches and release streams to the renewed certificate.
+Use this option with a tokenless workload identity. The three-argument form
+reads the files once. See [certificate renewal](../../docs/sdk-typescript-api.md#automatic-workload-certificate-reload)
+for the handover and failure behavior.
+
 Use `tlsFromFiles(caFile)` for server-authenticated TLS with a bearer token.
 Cleartext requires the explicit `insecure: true` option and is intended only
 for a trusted local development server:
