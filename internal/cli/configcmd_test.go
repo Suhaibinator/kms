@@ -107,6 +107,69 @@ func TestConfigValidateJSON(t *testing.T) {
 	}
 }
 
+func TestConfigShowExternalMTLS(t *testing.T) {
+	c := newTestCLI()
+	c.lookupEnv = mapLookup(map[string]string{"KMS_EXTERNAL_MTLS_FILE": "/etc/kms/workloads.yaml"})
+	if code := c.Run([]string{"config", "show"}); code != 0 {
+		t.Fatalf("config show exit = %d, stderr=%s", code, c.stderr())
+	}
+	for _, line := range strings.Split(c.stdout(), "\n") {
+		if strings.Join(strings.Fields(line), " ") == "security.external_mtls_file /etc/kms/workloads.yaml env KMS_EXTERNAL_MTLS_FILE" {
+			return
+		}
+	}
+	t.Fatalf("missing external trust path or source:\n%s", c.stdout())
+}
+
+func TestConfigValidateExternalMTLS(t *testing.T) {
+	dir := t.TempDir()
+	cert, key, _, _ := writeServerCert(t, dir, 1)
+	writeClientCA(t, filepath.Join(dir, "workloads.pem"), "workloads")
+	const valid = `anchors:
+  - name: cluster-prod
+    roots_file: workloads.pem
+    max_lifetime: 168h
+    mappings:
+      - uri: spiffe://example.org/ns/billing/sa/api
+        identity: billing-api
+`
+	for _, tc := range []struct {
+		name      string
+		body      string
+		wantError string
+	}{
+		{"missing file", "", "cannot open file"},
+		{"bad document", "anchors: [", "anchors list"},
+		{"missing root", strings.Replace(valid, "workloads.pem", "missing.pem", 1), "anchor cluster-prod: roots_file"},
+		{"invalid URI", strings.Replace(valid, "spiffe://example.org/ns/billing/sa/api", "kms://identity/admin", 1), "anchor cluster-prod: mappings[0].uri"},
+		{"valid", valid, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, tc.name+".yaml")
+			if tc.body != "" {
+				writeFile(t, path, tc.body)
+			}
+			c := newTestCLI()
+			code := c.Run([]string{"-o", "json", "config", "validate", "--tls-enabled", "--server-cert-file", cert,
+				"--server-key-file", key, "--external-mtls-file", path})
+			if tc.wantError == "" {
+				if code != 0 || decodeJSONStdout(t, c)["valid"] != true {
+					t.Fatalf("valid trust file: exit %d, stderr=%s", code, c.stderr())
+				}
+				return
+			}
+			if code != exitError || c.stdout() != "" {
+				t.Fatalf("expected external trust validation failure for %s: exit %d, stdout=%s, stderr=%s", path, code, c.stdout(), c.stderr())
+			}
+			for _, want := range []string{"security.external_mtls_file", path, tc.wantError} {
+				if !strings.Contains(c.stderr(), want) {
+					t.Errorf("missing %q in error: %s", want, c.stderr())
+				}
+			}
+		})
+	}
+}
+
 // An invalid configuration exits non-zero with the reason on stderr; stdout
 // stays empty rather than carrying a valid:false document a script could
 // mistake for success.

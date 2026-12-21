@@ -25,6 +25,7 @@ import type {
   CreateSecretResponse,
   DefaultsApplyResponse,
   DefaultsArtifactBody,
+  ExternalMTLSStatus,
   FleetOverview,
   HealthResponse,
   Identity,
@@ -883,6 +884,18 @@ export const api = {
       method: "POST",
       body: req,
     });
+  },
+  externalMTLS(request?: ApiRequestOptions): Promise<ExternalMTLSStatus> {
+    return apiFetch<ExternalMTLSStatus>("/external-mtls", request);
+  },
+  setIdentityExternalMTLS(name: string, enabled: boolean): Promise<Record<string, never>> {
+    return apiFetch<Record<string, never>>(
+      `/identities/${encodeURIComponent(name)}/external-mtls`,
+      {
+        method: "POST",
+        body: { enabled },
+      },
+    );
   },
   issueCert(name: string, ttlSeconds: number): Promise<IssueCertResponse> {
     return apiFetch<IssueCertResponse>("/identities/issue-cert", {

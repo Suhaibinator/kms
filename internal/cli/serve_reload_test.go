@@ -415,8 +415,48 @@ func TestReloadServeSwapsClientCA(t *testing.T) {
 	}
 }
 
+func TestReloadServeExternalTrust(t *testing.T) {
+	dir := t.TempDir()
+	cert, key, _, _ := writeServerCert(t, dir, 123)
+	body := tlsConfigBody(cert, key)
+	env := newReloadEnv(t, body)
+	svc := reloadTestService(t, env.c)
+	holder := tlsHolderFor(t, env.running, svc)
+	builtin := holder.Current().ClientCAs.Clone()
+	writeClientCA(t, filepath.Join(dir, "ca.pem"), "prod")
+	trust := filepath.Join(dir, "trust.yaml")
+	const valid = "anchors:\n- name: prod\n  roots_file: ca.pem\n  mappings:\n  - {uri: spiffe://example.org/ns/billing/sa/api, identity: billing-api}\n"
+	reload := func(active, degraded bool) {
+		t.Helper()
+		if out := env.reload(t, holder, svc); out.err != nil {
+			t.Fatal(out.err)
+		}
+		snapshot := svc.ExternalMTLS()
+		if (snapshot.Err() != nil) != degraded || holder.Current().ClientCAs.Equal(builtin) == active {
+			t.Fatalf("wanted active=%t degraded=%t, got %+v", active, degraded, snapshot.Status())
+		}
+	}
+	env.rewrite(t, body+fmt.Sprintf("  external_mtls_file: %q\n", trust))
+	writeConfigFile(t, trust, valid)
+	reload(true, false)
+	writeConfigFile(t, trust, "anchors: [")
+	reload(false, true)
+	writeConfigFile(t, trust, valid)
+	reload(true, false)
+
+	// A large combined CertificateRequest must not disrupt built-in clients.
+	cfg := holder.Current().Clone()
+	cfg.ClientCAs = builtin.Clone()
+	logger, _ := observedLogger()
+	if snap := prepareExternal(t.Context(), logger, svc, cfg, 60*1024, trust); snap.Err() == nil || !cfg.ClientCAs.Equal(builtin) {
+		t.Fatal("over-budget trust must be disabled without publishing its roots")
+	}
+	env.rewrite(t, body)
+	reload(false, false)
+}
+
 // TestReloadServeIgnoresCertPathsWithoutTLS: with TLS off the listeners hold no
-// certificate at all, so the three security.*_file settings are as unreloadable
+// certificate at all, so the security.*_file settings are as unreloadable
 // as the listen addresses — reported, never applied.
 func TestReloadServeIgnoresCertPathsWithoutTLS(t *testing.T) {
 	body := func(suffix string) string {

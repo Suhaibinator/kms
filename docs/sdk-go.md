@@ -31,7 +31,10 @@ go get github.com/Suhaibinator/kms/sdk/go/kmsclient
 
 ## Connecting
 
-If the application does not have credentials yet, follow the
+For a [cert-manager workload](external-mtls.md), use the mounted client pair
+and KMS server CA. The file helpers load once. [Build a fresh client](external-mtls.md#renew-the-workload-certificate)
+on rotation and restore subscriptions before retiring the old client.
+For KMS-issued credentials, follow the
 [production mTLS onboarding runbook](operations.md#connect-a-production-application-with-mtls)
 to create its namespace and identity and deliver its client cert/key plus the
 operator's server CA bundle.
@@ -48,8 +51,8 @@ if err != nil {
 defer client.Close()
 ```
 
-The recommended posture is a **client certificate** minted by the KMS's
-built-in CA (proof of possession; see [`security.md`](security.md)): the
+With either a built-in or external **client certificate** (see
+[`security.md`](security.md)), the
 identity derives from the cert server-side, so `Token` is not needed. Supply a
 `Token` only for token-method identities. `server-ca.crt` must trust the
 operator-provided **server** certificate. It is not the built-in client CA

@@ -3,7 +3,9 @@ package listenertls
 import (
 	"crypto/tls"
 	"sync"
-	"sync/atomic"
+
+	"github.com/Suhaibinator/kms/internal/core"
+	"github.com/Suhaibinator/kms/internal/externalmtls"
 )
 
 // Reloadable holds the derived listener configuration and lets it be replaced
@@ -15,31 +17,26 @@ import (
 //
 // GetConfigForClient rather than GetCertificate because the config it returns
 // governs Certificates, ClientCAs and ClientAuth for that handshake: the server
-// key pair and the client-CA pool swap in one pointer store, and the derived
+// key pair and the client-CA pool swap under one lock, and the derived
 // VerifyClientCertIfGiven policy travels with them. A custom
 // VerifyPeerCertificate would not do: the transports require the
 // stdlib-populated VerifiedChains that only the config's own ClientCAs
 // produce.
 //
-// Slots are built once per listener rather than cloned per handshake because
-// (1) ALPN is negotiated from the returned config's NextProtos — gRPC needs
-// ["h2"], HTTP ["h2", "http/1.1"] — and (2) a tls.Config generates its
-// session-ticket keys lazily per instance, so a fresh clone per handshake
-// would silently disable session resumption.
-//
-// Connections already established keep the certificate and verification
-// state they handshook with; only new handshakes see swapped material.
+// Select one slot and its mapping snapshot together. Existing connections
+// retain their own version even if the first request follows a reload.
 type Reloadable struct {
-	mu      sync.Mutex
-	derived *tls.Config
-	slots   []*slot
+	mu       sync.RWMutex
+	derived  *tls.Config
+	external *externalmtls.Snapshot
+	slots    []*slot
 }
 
 // slot is one listener's view: the derived config plus that listener's ALPN
 // protocols, replaced atomically on Swap.
 type slot struct {
 	protos []string
-	cfg    atomic.Pointer[tls.Config]
+	cfg    *tls.Config
 }
 
 // NewReloadable wraps the derived config (from Build). A nil derived config
@@ -61,26 +58,47 @@ func (r *Reloadable) Listener(nextProtos ...string) *tls.Config {
 	}
 	s := &slot{protos: append([]string(nil), nextProtos...)}
 	r.mu.Lock()
-	s.cfg.Store(slotConfig(r.derived, s.protos))
+	s.cfg = slotConfig(r.derived, s.protos)
 	r.slots = append(r.slots, s)
 	r.mu.Unlock()
 	return &tls.Config{
-		MinVersion:         tls.VersionTLS12,
-		GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) { return s.cfg.Load(), nil },
+		MinVersion: tls.VersionTLS12,
+		NextProtos: append([]string(nil), nextProtos...),
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			r.mu.RLock()
+			cfg, snapshot := s.cfg, r.external
+			r.mu.RUnlock()
+			if c, ok := hello.Conn.(*Conn); ok {
+				cfg = c.bind(cfg, snapshot)
+			}
+			return cfg, nil
+		},
 	}
 }
 
 // Swap installs derived for every listener. Handshakes in flight finish with
 // the config they started with; the next one sees the new material.
 func (r *Reloadable) Swap(derived *tls.Config) {
+	r.SwapExternal(derived, nil, nil)
+}
+
+// SwapExternal publishes TLS material and the mappings that own its CA
+// roots in a single critical section across both listeners.
+func (r *Reloadable) SwapExternal(derived *tls.Config, external *externalmtls.Snapshot, svc *core.Service) {
 	if r == nil {
 		return
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.derived = derived
+	// An admin who observes the new revision must be able to open a
+	// connection using it immediately. No handshakes can pick the previous
+	// configuration once the live status advances.
+	if svc != nil {
+		svc.SetExternalMTLS(external)
+	}
+	r.derived, r.external = derived, external
 	for _, s := range r.slots {
-		s.cfg.Store(slotConfig(derived, s.protos))
+		s.cfg = slotConfig(derived, s.protos)
 	}
 }
 
@@ -89,8 +107,8 @@ func (r *Reloadable) Current() *tls.Config {
 	if r == nil {
 		return nil
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	return r.derived
 }
 

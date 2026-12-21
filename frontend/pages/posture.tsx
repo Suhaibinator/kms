@@ -1,5 +1,7 @@
+import Link from "next/link";
 import { useCallback, useEffect, useId, useState } from "react";
 import CopyButton from "@/components/CopyButton";
+import { ExternalMappings, useExternalMTLS } from "@/components/ExternalMTLS";
 import { Icon } from "@/components/icons";
 import { RefreshControl } from "@/components/RefreshControl";
 import { headerLabels, SortHeaderRow, staticController } from "@/components/SortableTable";
@@ -186,6 +188,7 @@ function PostureSkeleton() {
 
 function Posture({ initialWindow }: { initialWindow: WindowValue }) {
   const toast = useToast();
+  const trust = useExternalMTLS(true);
   const now = useNow();
   const replaceQuery = useQueryReplace("/posture");
   const { begin } = useLatestRequest();
@@ -245,7 +248,15 @@ function Posture({ initialWindow }: { initialWindow: WindowValue }) {
       <PageHeader
         title="Security posture"
         subtitle="What is about to expire, how old the key is, and whether admin authentication is in its strong posture. Metadata only — never a value, token, or key."
-        actions={<RefreshControl loading={loading} onRefresh={() => void load(expiryWindow)} />}
+        actions={
+          <RefreshControl
+            loading={loading || (!trust.status && !trust.failed)}
+            onRefresh={() => {
+              void load(expiryWindow);
+              void trust.refresh();
+            }}
+          />
+        }
       />
 
       {error ? (
@@ -299,8 +310,8 @@ function Posture({ initialWindow }: { initialWindow: WindowValue }) {
                     ? "client cert required"
                     : "client cert relaxed"}
                 </Badge>
-                <Badge kind={posture.auth.mtls_enabled ? "success" : "neutral"}>
-                  {posture.auth.mtls_enabled ? "mTLS on" : "mTLS off"}
+                <Badge kind="neutral">
+                  {posture.auth.mtls_enabled ? "Client CA file enabled" : "Client CA file off"}
                 </Badge>
                 <Badge kind={posture.auth.tls_enabled ? "success" : "danger"}>
                   {posture.auth.tls_enabled ? "TLS on" : "TLS off"}
@@ -334,6 +345,18 @@ function Posture({ initialWindow }: { initialWindow: WindowValue }) {
                 Snapshot taken <When iso={posture.generated_at} now={now} />
               </div>
             </div>
+          </div>
+
+          <div className="card">
+            <h2 className="card-title">External mTLS</h2>
+            <p className="faint text-sm mb-4">
+              The deployment trust file maps workload certificates to client identities. Each client
+              must also allow external mTLS. Successful connections reflect this server since
+              startup. See the{" "}
+              <Link href="/audit?event_type=external_mtls.reload">reload history</Link> for
+              configuration changes.
+            </p>
+            <ExternalMappings trust={trust} />
           </div>
 
           {/* A segmented control, not a filter row: `.filters` drops a bare

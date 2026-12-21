@@ -132,6 +132,7 @@ func (c *CLI) cmdDev(args []string) int {
 		"--server-cert-file", facts.serverCertFile,
 		"--server-key-file", facts.serverKeyFile,
 		"--client-ca-file=",
+		"--external-mtls-file=",
 		"--mtls-enabled=false",
 		// The banner hands out a bearer token and tells the reader to use it.
 		// Requiring an admin client certificate as well would make every

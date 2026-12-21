@@ -96,9 +96,9 @@ func TestV03GreenfieldBaselineAndExactReopen(t *testing.T) {
 		_ = db.Close()
 		t.Fatalf("close schema-version rows: %v", err)
 	}
-	if !reflect.DeepEqual(versions, []int{5}) {
+	if !reflect.DeepEqual(versions, []int{6}) {
 		_ = db.Close()
-		t.Fatalf("schema versions = %v, want [5]", versions)
+		t.Fatalf("schema versions = %v, want [6]", versions)
 	}
 	var changeLogDDL string
 	if err := db.QueryRow("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'change_log'").Scan(&changeLogDDL); err != nil {

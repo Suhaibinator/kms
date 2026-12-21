@@ -33,6 +33,8 @@ export interface Identity {
   // signed-in identity, from /whoami.
   auth_method?: string;
   has_token?: boolean;
+  // A client must also have a matching rule in the operator's trust file.
+  external_mtls?: boolean;
   certs?: IdentityCert[];
 }
 
@@ -351,13 +353,29 @@ export interface ListIdentitiesResponse {
   next_page_token: string;
 }
 
+export interface ExternalMTLSStatus {
+  revision: string;
+  error?: string;
+  anchors: Array<{
+    name: string;
+    error?: string;
+    mappings: Array<{
+      uri: string;
+      identity: string;
+      last_success_unix_ms?: number;
+      last_serial?: string;
+    }>;
+  }>;
+}
+
 export interface CreateIdentityRequest {
   name: string;
   kind: IdentityKind;
   // null = unbound. When set, the identity gets the implicit home-namespace
   // grant for reads/lists within it.
   namespace: NamespaceRef | null;
-  auth_methods: AuthMethod[];
+  // external-mtls is a registration choice. It never appears on a namespace.
+  auth_methods: AuthMethod[] | ["external-mtls"];
   // Only meaningful when auth_methods includes "mtls".
   cert_ttl_seconds: number;
 }

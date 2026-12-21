@@ -32,8 +32,10 @@ rendering, and the frontend; the server never parses it.
 
 ## Authentication
 
-Every request (except `/api/v1/auth/login`, `/api/v1/auth/connection`, `/api/v1/health`, and
-`/api/v1/ca`) requires:
+Every request except `/api/v1/auth/login`, `/api/v1/auth/connection`,
+`/api/v1/health` and `/api/v1/ca` requires authentication. A client may use
+an enrolled certificate or a [mapped external certificate](external-mtls.md)
+over TLS. Token callers send this header.
 
 ```
 Authorization: Bearer <token>
@@ -41,6 +43,10 @@ Authorization: Bearer <token>
 
 Tokens are identity tokens (admin or client) minted by `parameter-store
 create-admin` or the identities API.
+When a client presents an external certificate, omit the token. A supplied
+token must verify as the same client. External certificate failures refuse
+the request even when a token is valid. The console login endpoint still
+requires the token in the request body.
 
 The authenticated API and the login endpoint are **same-origin only**. A
 request a browser marks as started by another site — `Sec-Fetch-Site:
@@ -870,10 +876,10 @@ satisfies the certificate half of its credentials. The HTTP API exposes the
 same namespace configuration, so the two methods are summarized here for
 completeness:
 
-- **mTLS** clients authenticate with a client certificate minted by the
-  built-in CA (see `GET /api/v1/ca` and the identities endpoints). Certificates
-  prove possession. The private key is generated server-side, returned once,
-  never persisted by the server, and must then be retained by the client.
+- **mTLS** clients prove possession of a client private key. For built-in CA
+  issuance the server returns the key once. For external mTLS the workload
+  keeps its own key and the server maps a verified SPIFFE URI to a client.
+  Both report `auth_method: "mtls"`.
 - **token** clients authenticate with a bearer token, which is
   possession-free: whoever holds the string is treated as the app.
 
@@ -1003,6 +1009,7 @@ tombstones have `state: "destroyed"` and `bound: false`.
   "created_at_unix_ms": 0,
   "namespace": { "env": "prod", "app": "gradethis" },
   "has_token": true,
+  "external_mtls": false,
   "certs": [
     { "serial": "0a1b2c", "fingerprint": "<64 lowercase hex characters>",
       "not_after_unix_ms": 0, "revoked_at_unix_ms": 0,
@@ -1012,8 +1019,9 @@ tombstones have `state: "destroyed"` and `bound: false`.
 ```
 
 `namespace` is `null` for unbound (admin/tooling) identities. `has_token` is
-true when the identity has a bearer token. `certs` lists issued client
-certificates; `revoked_at_unix_ms` of `0` means valid.
+true when the identity has a bearer token. `external_mtls` marks eligibility
+for external mapping. `certs` lists only KMS-issued client certificates.
+`revoked_at_unix_ms` of `0` means the certificate has not been revoked.
 
 `CertBundle` (returned exactly once, never stored server-side):
 ```json
@@ -1080,7 +1088,7 @@ namespace.
   when `security.admin_require_client_cert` is off *or* TLS is off, since the
   requirement cannot be enforced without a handshake.
   `client_cert_presented` is true when *this* connection carried a client
-  certificate the TLS layer chain-verified against the built-in CA; it says
+  certificate the TLS layer chain-verified against a trusted CA. It says
   nothing about whether that certificate is enrolled, unrevoked, or names an
   admin. These fields remain available for compatibility; the login page uses
   the independent connection diagnostics endpoint instead.
@@ -1259,15 +1267,42 @@ rules (a deny still wins).
   requested; `cert` (the one-time PEM bundle) present only when `"mtls"` was
   requested. `cert_ttl_seconds` applies to the initial certificate (server
   default 90 days when omitted). Both `token` and `cert` are shown once.
+  For `"kind": "client"`, omitted or empty `auth_methods` issues a local
+  certificate. To register a client without minting local credentials, use
+  `"auth_methods": ["external-mtls"]` alone and omit `cert_ttl_seconds`.
+  The response contains only `identity`, with `external_mtls: true`.
   For `"kind": "admin"` the only valid credential is a token: an omitted or
   empty `auth_methods` means `["token"]`, and including `"mtls"` is rejected
   with `400 invalid_argument`, because admin certificates are minted only by
   `parameter-store admin-cert issue` on the server host. The response for an
-  admin therefore always has `cert: null`, and the new admin cannot sign in
+  admin therefore omits `cert`, and the new admin cannot sign in
   until a certificate is issued offline.
+- `POST /api/v1/identities/{name}/external-mtls` — admin only.
+  Send `{"enabled":true}` or `{"enabled":false}` → `{}`. Changes a client's
+  opt-in without issuing or revoking its local credentials. Admin identities
+  cannot opt in.
+- `GET /api/v1/external-mtls` — admin only. Shows the active server's
+  external configuration and process-local usage. For example, a configured
+  mapping with no observed success since startup looks like this.
+  ```json
+  {
+    "revision": "<configuration digest>",
+    "error": "",
+    "anchors": [{
+      "name": "cluster-prod", "error": "",
+      "mappings": [{
+        "uri": "spiffe://example.org/ns/billing/sa/api",
+        "identity": "billing-api", "last_success_unix_ms": 0, "last_serial": ""
+      }]
+    }]
+  }
+  ```
+  Inspect `error` at both levels. A listed mapping alone does not grant
+  access. Operators manage the profiles in the [trust file](external-mtls.md).
 - `POST /api/v1/identities/rotate` — `{"name"}` → `{"token": "..."}`
   Mints a new bearer token and invalidates the current one (shown once). For
-  token identities; mTLS identities rotate via `issue-cert` instead.
+  token identities. Use `issue-cert` for KMS-issued certificates. The external
+  issuer handles workload certificate renewal.
 - `POST /api/v1/identities/issue-cert` — `{"name", "ttl_seconds": 7776000}` →
   `{"cert": CertBundle}`
   Issues an additional client certificate (shown once). Multiple concurrent

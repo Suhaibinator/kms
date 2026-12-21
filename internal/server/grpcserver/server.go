@@ -120,7 +120,7 @@ func New(svc *core.Service, hub *watch.Hub, cfg Config) (*Server, error) {
 		}),
 	}
 	if cfg.TLS != nil {
-		opts = append(opts, grpc.Creds(credentials.NewTLS(cfg.TLS)))
+		opts = append(opts, grpc.Creds(serverCredentials{credentials.NewTLS(cfg.TLS), svc}))
 	}
 
 	s.grpc = grpc.NewServer(opts...)

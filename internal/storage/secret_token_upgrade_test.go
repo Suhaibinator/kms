@@ -31,7 +31,7 @@ func legacyTokenDatabase(t *testing.T) string {
 			t.Error(err)
 		}
 	}()
-	objects, err := referenceSchema(true)
+	objects, err := referenceSchema(1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +138,7 @@ func TestLegacyBaselineRejectedBeforeAnyWrite(t *testing.T) {
 	if err := db.Callback().Update().Before("gorm:update").Register("test:observe-write", func(tx *gorm.DB) { wrote = true }); err != nil {
 		t.Fatal(err)
 	}
-	if err := upgradeSecretTokenSchema(db); err == nil {
+	if err := upgradeBaseline(db); err == nil {
 		t.Fatal("legacy baseline accepted")
 	}
 	if wrote {

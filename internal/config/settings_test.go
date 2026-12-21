@@ -228,6 +228,17 @@ func TestResolvePrecedence(t *testing.T) {
 			wantFlag:    "/flag.db",
 		},
 		{
+			name:        "external mTLS file",
+			key:         "security.external_mtls_file",
+			file:        "security:\n  external_mtls_file: /file.yaml\n",
+			wantDefault: "",
+			wantFile:    "/file.yaml",
+			env:         "/env.yaml",
+			wantEnv:     "/env.yaml",
+			flagArgs:    []string{"--external-mtls-file=/flag.yaml"},
+			wantFlag:    "/flag.yaml",
+		},
+		{
 			name:        "int",
 			key:         "server.verify_defaults.burst",
 			file:        "server:\n  verify_defaults:\n    burst: 11\n",

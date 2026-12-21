@@ -162,9 +162,8 @@ synchronous `grpc.Channel`.
 
 ## Identity and discovery
 
-The recommended posture is a **client certificate** minted by the
-KMS's built-in CA: it proves possession — a stolen bearer token alone is
-useless where a namespace requires mTLS — and the server derives the
+Use a **client certificate** issued by KMS or a configured workload CA.
+It proves possession of the private key and the server derives the
 identity, and thus the namespace, from the certificate. Build the transport
 with `mtls_from_files(...)` (see [TLS / mTLS](#tls--mtls)) and leave `token`
 unset. A bearer token is still supported, and is admitted only where the
@@ -351,6 +350,10 @@ from the structured status alone and uses fixed safe text; even a buggy or
 hostile peer cannot reflect credential material into an exception.
 
 ## TLS / mTLS
+
+For [external mTLS](external-mtls.md), use the mounted workload certificate
+and key with the KMS server CA. After renewal, call `mtls_from_files` again
+and [replace the client and channel](external-mtls.md#renew-the-workload-certificate).
 
 ```python
 from kms_paramstore import Client, tls_from_files, mtls_from_files

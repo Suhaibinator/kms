@@ -32,10 +32,9 @@ import (
 var ErrPurgeCleanupPending = errors.New("secret purge committed; database artifact cleanup is pending")
 
 // ErrRequiredAuditUnavailable identifies a failed audit insert that caused a
-// mutation transaction to roll back — a binding mutation, or any destructive
-// removal applied through DeleteWithAudit. Core uses the sentinel for metrics
-// and maps it to a fixed failed-precondition response; the underlying database
-// error is never exposed to clients.
+// mutation transaction to roll back, including external mTLS opt-in changes.
+// Core counts the failure and maps it to a fixed failed-precondition response
+// without exposing the underlying database error.
 var ErrRequiredAuditUnavailable = errors.New("required binding audit unavailable")
 
 // DestructiveKind identifies the resource a DestructiveMutation removes.
@@ -231,6 +230,10 @@ type CreateIdentityParams struct {
 	// Cert, when non-nil, is inserted in the same transaction as the identity.
 	// This makes first-certificate issuance atomic and retry-safe.
 	Cert *domain.IdentityCert
+	// ExternalMTLS opts a client into external issuer mappings. Registration
+	// requires the admin's identity.write audit and issues no local credentials.
+	ExternalMTLS bool
+	Audit        *domain.AuditEvent
 }
 
 // CAKeyRecord is one built-in CA key. Private key material is envelope-encrypted
@@ -423,6 +426,9 @@ type Store interface {
 	GetIdentityByName(ctx context.Context, name string) (domain.Identity, error)
 	ListIdentities(ctx context.Context, page ListPage) ([]domain.Identity, string, error)
 	SetIdentityDisabled(ctx context.Context, name string, disabled bool) error
+	// SetIdentityExternalMTLS commits the client's opt-in and the admin's
+	// identity.write audit row together.
+	SetIdentityExternalMTLS(ctx context.Context, name string, enabled bool, audit domain.AuditEvent) error
 	// UpdateIdentityTokenHash replaces an identity's token hash (nil clears it).
 	UpdateIdentityTokenHash(ctx context.Context, name string, tokenHash []byte) error
 

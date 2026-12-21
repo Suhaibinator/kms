@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/x509"
 	"strings"
+	"sync/atomic"
 
 	"github.com/Suhaibinator/kms/internal/domain"
+	"github.com/Suhaibinator/kms/internal/externalmtls"
 )
 
 // CredentialInput carries the raw credentials a transport extracted from one
@@ -19,14 +21,22 @@ type CredentialInput struct {
 	// PeerCert is the leaf client certificate the TLS layer chain-verified
 	// against the listener's client-CA pool, or nil when the peer presented
 	// none. Transports must only pass a certificate with a verified chain.
-	PeerCert   *x509.Certificate
-	RemoteAddr string
-	UserAgent  string
-	RequestID  string
+	PeerCert *x509.Certificate
+	// These fields travel together from one TLS connection. External is the
+	// snapshot selected by its handshake. ExternalIdentityID starts at zero
+	// and pins the first successful resolution, even on a multiplexed channel.
+	External           *externalmtls.Snapshot
+	VerifiedChains     [][]*x509.Certificate
+	ExternalIdentityID *atomic.Int64
+	RemoteAddr         string
+	UserAgent          string
+	RequestID          string
 }
 
 // ResolvePrincipal verifies the presented credentials and combines them into a
-// Principal. A client certificate and a bearer token are verified
+// Principal. External mTLS is strict: a rejected external certificate can
+// never fall back to a token and a token, if sent, must identify the same
+// client. For built-in credentials, a client certificate and token are verified
 // independently and an invalid one is dropped, so a client that also holds a
 // valid token can still authenticate where the namespace admits the token
 // method. When both are valid they must name the same identity; the result
@@ -41,6 +51,18 @@ type CredentialInput struct {
 // identity, so a successful request never reads as a failed login. Errors are
 // generic and never reveal which credential was wrong.
 func (s *Service) ResolvePrincipal(ctx context.Context, in CredentialInput) (Principal, error) {
+	if in.External != nil && in.PeerCert != nil {
+		// A transport supplying external trust must bind the leaf to verified
+		// evidence on this connection, including after TLS resumption.
+		if len(in.VerifiedChains) == 0 || len(in.VerifiedChains[0]) == 0 ||
+			!in.PeerCert.Equal(in.VerifiedChains[0][0]) {
+			return s.resolveExternal(ctx, in, externalmtls.Proof{}, "unverified_chain")
+		}
+		proof, external, reason := in.External.Verify(in.VerifiedChains, s.now())
+		if external {
+			return s.resolveExternal(ctx, in, proof, reason)
+		}
+	}
 	token := strings.TrimSpace(in.Token)
 	certPresented := in.PeerCert != nil
 	tokenPresented := token != ""
@@ -148,6 +170,9 @@ func (s *Service) ResolvePrincipal(ctx context.Context, in CredentialInput) (Pri
 // certificate, so Serial and Fingerprint are bound) AND also presented its
 // bearer token.
 func (s *Service) adminAdmitted(pr Principal) bool {
+	if pr.external != nil {
+		return pr.Identity.Kind == domain.IdentityKindClient
+	}
 	if !pr.IsAdmin() || !s.adminRequireClientCert.Load() {
 		return true
 	}

@@ -26,6 +26,7 @@ import (
 	"github.com/Suhaibinator/kms/internal/ca"
 	"github.com/Suhaibinator/kms/internal/crypto"
 	"github.com/Suhaibinator/kms/internal/domain"
+	"github.com/Suhaibinator/kms/internal/externalmtls"
 	"github.com/Suhaibinator/kms/internal/policy"
 	"github.com/Suhaibinator/kms/internal/ratelimit"
 	"github.com/Suhaibinator/kms/internal/storage"
@@ -76,9 +77,12 @@ type Principal struct {
 	// long-lived reauthorization to the enrolled certificate rather than merely
 	// to issuer-scoped serial and SAN claims. Empty for token callers.
 	Fingerprint string
-	RemoteAddr  string
-	UserAgent   string
-	RequestID   string
+	// external is the immutable proof bound to this external mTLS stream.
+	// A built-in certificate always uses the enrollment check instead.
+	external   *externalmtls.Proof
+	RemoteAddr string
+	UserAgent  string
+	RequestID  string
 }
 
 // IsAdmin reports whether the principal has the admin kind. Admin-kind
@@ -110,6 +114,7 @@ type Service struct {
 	keyWriteMu   sync.RWMutex
 	hub          atomic.Pointer[Hub]
 	ca           atomic.Pointer[ca.CA]
+	external     externalTrust
 	auditEnabled atomic.Bool
 	// adminRequireClientCert is the effective admin client-certificate
 	// requirement (security.admin_require_client_cert, relaxed by serve when
@@ -151,6 +156,7 @@ func New(store storage.Store, logger *zap.Logger, version string) *Service {
 		bindingCohortPreviews: ratelimit.New(defaultBindingCohortPreviewRequestsPerHour/60.0, defaultBindingCohortPreviewBurst),
 	}
 	s.auditEnabled.Store(true)
+	s.external.snapshot = externalmtls.Load("", nil)
 	s.adminRequireClientCert.Store(true)
 	s.verifyLimits.Store(newVerifyLimiters(DefaultVerifyDefaultsLimits()))
 	var h Hub = noopHub{}
@@ -606,14 +612,15 @@ func (s *Service) AuthorizeSubscribeContext(ctx context.Context, pr Principal, n
 //
 // Credential re-check: for token streams it re-authenticates the bearer token
 // itself, so rotating or revoking a token drops the stream (ErrUnauthenticated).
-// For mTLS streams it re-checks that the identity is still enabled AND that the
-// exact presenting certificate (serial plus fingerprint) is still enrolled and
-// valid, so revoking a single cert drops the stream. Any transport that builds
+// External mTLS streams keep their original mapping and re-check current trust,
+// denial, client eligibility, expiry and any supplied token. Built-in streams
+// re-check that the identity is still enabled and the presenting certificate
+// is still enrolled and valid. Any transport that builds
 // an mTLS Principal MUST populate Serial and Fingerprint; missing either fails
 // reauthorization closed. An admin stream admitted under the client-certificate
 // requirement presented both credentials, so its bearer token is re-checked as
 // well: rotating the admin token drops the stream just as revoking the
-// certificate does. Non-admin callers that happened to present both are only
+// certificate does. Built-in client callers that presented both are only
 // re-checked on the certificate, the credential that admitted them.
 //
 // Authorization re-check: for each subscribed namespace it re-runs the same
@@ -640,6 +647,12 @@ func (s *Service) ReauthorizeWatch(ctx context.Context, pr Principal, namespaces
 			return err
 		}
 	case domain.AuthMethodMTLS:
+		if pr.external != nil {
+			if err := s.reauthorizeExternal(ctx, pr); err != nil {
+				return err
+			}
+			break
+		}
 		id, err := s.store.GetIdentityByName(ctx, pr.Identity.Name)
 		if err != nil || id.Disabled || id.Kind != pr.Identity.Kind {
 			return domain.Errorf(domain.ErrUnauthenticated, "invalid credentials")

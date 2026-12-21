@@ -297,6 +297,27 @@ describe("NamespacesPage", () => {
     );
   });
 
+  it("warns about external mTLS clients even without KMS-issued certificates", async () => {
+    mocks.namespaces.namespaces = [namespace("dev", { methods: ["mtls", "token"] })];
+    mocks.listIdentities.mockResolvedValue({
+      identities: [
+        {
+          name: "payments-external",
+          kind: "client",
+          namespace: { env: "dev", app: "payments-api" },
+          certs: [],
+          external_mtls: true,
+        },
+      ],
+      next_page_token: "",
+    });
+    render(<NamespacesPage />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    const modal = within(await screen.findByRole("dialog", { name: "Edit dev/payments-api" }));
+    fireEvent.click(modal.getByRole("checkbox", { name: /mTLS/ }));
+    expect(await modal.findByText("payments-external")).toBeVisible();
+  });
+
   it("treats a live unbound credential as unknown policy impact", async () => {
     mocks.namespaces.namespaces = [namespace("dev", { methods: ["mtls", "token"] })];
     mocks.listIdentities.mockResolvedValue({

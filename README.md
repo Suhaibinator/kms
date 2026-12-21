@@ -80,6 +80,11 @@ deployment, start at [Quickstart](#quickstart).
   mTLS-only**. Administrators additionally need a certificate of their own
   (ECDSA P-256, importable into a browser) alongside their token; theirs is
   issued only offline on the KMS host.
+- **External workload certificates**. A Kubernetes pod can use its
+  [cert-manager SPIFFE certificate](docs/external-mtls.md) to connect without
+  storing a KMS bootstrap token or distributing a KMS-issued private key.
+  Operators map a verified CA and exact URI to one opted-in client. The
+  existing namespace and policy checks apply.
 - **Namespace-native RBAC** with deny precedence: rules are
   `{operation, env, app}` (env/app exact or `*`) over per-operation verbs (`secret:read`, `parameter:write`,
   `admin:key:rotate`, …), plus an **implicit home-namespace grant** — a
@@ -462,8 +467,9 @@ should actually use instead of calling `GetSecret` directly.
 
 ### Connect a production application with mTLS
 
-Production uses four distinct certificate roles. Keeping the direction of
-trust clear prevents the most common setup mistake:
+For certificates issued by cert-manager, use the
+[external mTLS setup and renewal guide](docs/external-mtls.md).
+The built-in CA workflow below uses four distinct certificate roles.
 
 | Certificate role | Created and stored by | Used for |
 |---|---|---|
@@ -591,12 +597,12 @@ it before a restart. Full reference, including the env var and flag table, is
 in [`docs/operations.md`](docs/operations.md#configuration).
 
 A running server re-reads the file on `SIGHUP` (`systemctl reload
-parameter-store`) with the same precedence: the log level and the server
-keypair and client-CA files are swapped for new connections, established ones
-keep what they handshook with, and a bad file is rejected with one log line and
-no change at all. Everything else — listen addresses, the database path, the
-TLS on/off switches, `admin_require_client_cert`, `audit.enabled` — still takes
-a restart. See [Hot reload (SIGHUP)](docs/operations.md#hot-reload-sighup).
+parameter-store`) with the same precedence. It updates the log level, TLS
+files and external trust rules. Established connections retain their identity.
+An invalid external profile disables that profile. Live revocations take
+effect on the next request or stream check. Changes to listen addresses, the
+database path, the TLS switches, `admin_require_client_cert` and `audit.enabled`
+still require a restart. See [Hot reload (SIGHUP)](docs/operations.md#hot-reload-sighup).
 
 ```yaml
 server:
@@ -613,11 +619,12 @@ storage:
 security:
   tls_enabled: true
   # Built-in-CA client certificates work whenever TLS is enabled. This flag
-  # only adds an operator-supplied client CA to the gRPC trust pool.
+  # only adds an operator-supplied client CA to the TLS trust pool.
   mtls_enabled: false
   server_cert_file: "/etc/parameter-store/tls/server.crt"
   server_key_file: "/etc/parameter-store/tls/server.key"
   client_ca_file: ""
+  external_mtls_file: ""  # Optional workload CA profiles and identity mappings.
   trust_proxy_headers: false
   # Admins present a built-in-CA client certificate as well as their token.
   # Default true; relaxed with a warning while tls_enabled is false.
@@ -668,9 +675,9 @@ Full detail: [`docs/security.md`](docs/security.md). Summary:
   purge historical versions after compromise; unbound versions have their own
   all-version preview and guarded administrator purge. See
   [`docs/binding-keys.md`](docs/binding-keys.md).
-- **Proof of identity**: machine clients authenticate by mTLS client
-  certificate from the built-in CA (identity is the cert's
-  `kms://identity/<name>` URI SAN); tokens remain available where a
+- **Proof of identity**: machine clients authenticate by mTLS with either
+  an enrolled built-in certificate (`kms://identity/<name>`) or a configured
+  [external workload certificate](docs/external-mtls.md). Tokens remain available where a
   namespace allows them. Each namespace's `allowed_auth_methods` gates which
   method admits a caller at all, checked before authorization.
 - **Administrators present both credentials**: while
@@ -773,6 +780,8 @@ See the [`frontend` development guide](frontend/README.md) for local workflows a
   monitoring.
 - [`docs/security.md`](docs/security.md) — the encryption, authentication,
   authorization, and audit model in depth.
+- [`docs/external-mtls.md`](docs/external-mtls.md) — Kubernetes onboarding,
+  certificate renewal, emergency revocation and rollback.
 - [`docs/binding-keys.md`](docs/binding-keys.md) — binding-key reads and writes,
   versioned protection transitions, historical cohorts, and purge guarantees.
 - [`docs/sdk-go.md`](docs/sdk-go.md) — the Go client SDK.

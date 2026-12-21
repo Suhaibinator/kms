@@ -341,7 +341,9 @@ type CreateIdentityResult struct {
 
 // CreateIdentity mints a new identity and its credentials. Admin only. A client
 // identity may be minted with a bearer token, a client-certificate bundle, or
-// both, per AuthMethods (empty defaults to mTLS-only, the strongest posture).
+// both, per AuthMethods (empty defaults to mTLS-only). "external-mtls" on its
+// own registers an eligible client without generating local credentials. It
+// is a creation option only. The namespace method for these clients is mtls.
 // An admin identity always receives a token and never a certificate here:
 // admin client certificates are minted only by the offline CLI on the server
 // host (IssueLocalAdminCertificate), so requesting "mtls" for an admin is an
@@ -366,9 +368,16 @@ func (s *Service) CreateIdentity(ctx context.Context, pr Principal, in CreateIde
 		methods []domain.AuthMethod
 		err     error
 	)
-	if in.Kind == domain.IdentityKindAdmin {
+	external := authMethodAllowed(in.AuthMethods, "external-mtls")
+	switch {
+	case external:
+		if in.Kind != domain.IdentityKindClient || len(in.AuthMethods) != 1 || in.CertTTL != 0 {
+			return CreateIdentityResult{}, domain.Errorf(domain.ErrInvalidArgument,
+				"external-mtls requires a client with no other credential methods or certificate lifetime")
+		}
+	case in.Kind == domain.IdentityKindAdmin:
 		methods, err = normalizeAdminAuthMethods(in.AuthMethods)
-	} else {
+	default:
 		methods, err = normalizeAuthMethods(in.AuthMethods)
 	}
 	if err != nil {
@@ -400,19 +409,31 @@ func (s *Service) CreateIdentity(ctx context.Context, pr Principal, in CreateIde
 		certRec = &generated
 	}
 
-	id, err := s.store.CreateIdentity(ctx, storage.CreateIdentityParams{
-		Name:      in.Name,
-		Kind:      in.Kind,
-		TokenHash: hash,
-		Namespace: in.Namespace,
-		Cert:      certRec,
-	})
+	params := storage.CreateIdentityParams{
+		Name:         in.Name,
+		Kind:         in.Kind,
+		TokenHash:    hash,
+		Namespace:    in.Namespace,
+		Cert:         certRec,
+		ExternalMTLS: external,
+	}
+	meta := map[string]string{"action": "create", "kind": in.Kind}
+	if external {
+		meta["external_mtls"] = "true"
+		ev := s.buildEvent(pr, "identity.write", domain.ResourceIdentity, domain.Ref{Key: in.Name}, 0, "allow", meta)
+		params.Audit = &ev
+	}
+	id, err := s.store.CreateIdentity(ctx, params)
+	if external {
+		err = s.externalIdentityMutationResult(err)
+	}
 	if err != nil {
 		return CreateIdentityResult{}, err
 	}
 
-	meta := map[string]string{"action": "create", "kind": in.Kind}
-	s.auditName(ctx, pr, "identity.write", domain.ResourceIdentity, in.Name, "allow", meta)
+	if !external {
+		s.auditName(ctx, pr, "identity.write", domain.ResourceIdentity, in.Name, "allow", meta)
+	}
 
 	// Re-read to return the full admin-facing view (namespace binding, cert
 	// summaries). Fall back to the create result if the re-read fails.
@@ -420,6 +441,33 @@ func (s *Service) CreateIdentity(ctx context.Context, pr Principal, in CreateIde
 		id = full
 	}
 	return CreateIdentityResult{Identity: id, Token: token, Cert: bundle}, nil
+}
+
+// SetIdentityExternalMTLS toggles eligibility for an external mapping without
+// issuing, replacing, or revoking any local credentials. The store checks the
+// target kind and commits the change and its mandatory audit row together.
+func (s *Service) SetIdentityExternalMTLS(ctx context.Context, pr Principal, name string, enabled bool) error {
+	if err := s.requireAdmin(ctx, pr, "identity.write", domain.ResourceIdentity, name); err != nil {
+		return err
+	}
+	if !identityNameRe.MatchString(name) {
+		return domain.Errorf(domain.ErrInvalidArgument, "invalid identity name %q", name)
+	}
+	ev := s.buildEvent(pr, "identity.write", domain.ResourceIdentity, domain.Ref{Key: name}, 0, "allow",
+		map[string]string{"action": "set-external-mtls", "external_mtls": strconv.FormatBool(enabled)})
+	return s.externalIdentityMutationResult(s.store.SetIdentityExternalMTLS(ctx, name, enabled, ev))
+}
+
+func (s *Service) externalIdentityMutationResult(err error) error {
+	if errors.Is(err, storage.ErrRequiredAuditUnavailable) {
+		s.m().AuditWriteFailed()
+		s.log.Error("required audit append failed (external mTLS identity change rolled back)")
+		return errAuditUnavailable
+	}
+	if err == nil {
+		s.m().AuditEvent("identity.write", "allow")
+	}
+	return err
 }
 
 // guardCertTarget restricts a certificate operation reached via the delegated

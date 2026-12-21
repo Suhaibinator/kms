@@ -6,6 +6,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/Suhaibinator/kms/internal/config"
+	"github.com/Suhaibinator/kms/internal/externalmtls"
 )
 
 // cmdConfig dispatches the `config` group: inspect and validate the server
@@ -35,7 +36,7 @@ func (c *CLI) configUsage() {
 
 Commands:
   show       Print the effective configuration and the source of every value.
-  validate   Resolve the configuration and run the same checks serve performs.
+  validate   Check the configuration, TLS file paths and external mTLS profiles.
 
 Both commands accept --config and every server setting flag, so they show
 exactly what serve (or init, backup, restore, ...) would use with the same
@@ -105,13 +106,13 @@ func configSettingsJSON(cfg *config.Config, prov config.Provenance) []configSett
 	return settings
 }
 
-// cmdConfigValidate resolves the configuration and runs Config.Validate, which
-// also checks that referenced TLS files exist.
+// cmdConfigValidate rejects any invalid external profile, even though serve
+// isolates invalid profiles so healthy clients can keep connecting.
 func (c *CLI) cmdConfigValidate(args []string) int {
 	fs := c.newFlags("config validate")
 	r := c.serverSettings(fs)
 	c.setUsage(fs, "config validate [flags]",
-		"Resolve the configuration and check it the way serve does, including that referenced TLS files exist.", true)
+		"Check the configuration, TLS file paths and external mTLS profiles.", true)
 	if !c.parseFlags(fs, args) {
 		return 2
 	}
@@ -124,6 +125,11 @@ func (c *CLI) cmdConfigValidate(args []string) int {
 	}
 	if err := cfg.Validate(); err != nil {
 		return c.failErr("invalid configuration", err)
+	}
+	if file := cfg.Security.ExternalMTLSFile; file != "" {
+		if err := externalmtls.Load(file, nil).Err(); err != nil {
+			return c.failErr("invalid configuration", fmt.Errorf("security.external_mtls_file %q: %w", file, err))
+		}
 	}
 	if c.jsonOutput() {
 		// Only the valid case reaches this point; an invalid configuration

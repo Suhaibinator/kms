@@ -43,6 +43,14 @@ func (s *SQLStore) hydrateIdentity(db *gorm.DB, m identityModel, withCerts bool)
 // CreateIdentity stores a new identity. TokenHash may be nil (cert-only) and
 // Namespace may be nil (unbound). A non-nil Namespace must already exist.
 func (s *SQLStore) CreateIdentity(ctx context.Context, params CreateIdentityParams) (domain.Identity, error) {
+	if params.ExternalMTLS {
+		if params.Kind != domain.IdentityKindClient || params.TokenHash != nil || params.Cert != nil {
+			return domain.Identity{}, domain.Errorf(domain.ErrInvalidArgument, "external mTLS registration requires a client without local credentials")
+		}
+		if params.Audit == nil {
+			return domain.Identity{}, ErrRequiredAuditUnavailable
+		}
+	}
 	m := identityModel{
 		Name:         params.Name,
 		Kind:         params.Kind,
@@ -50,6 +58,7 @@ func (s *SQLStore) CreateIdentity(ctx context.Context, params CreateIdentityPara
 		Disabled:     0,
 		CreatedAt:    fmtTime(nowUTC()),
 		MetadataJSON: "{}",
+		ExternalMTLS: b2i(params.ExternalMTLS),
 	}
 	var out domain.Identity
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -86,6 +95,9 @@ func (s *SQLStore) CreateIdentity(ctx context.Context, params CreateIdentityPara
 			return err
 		}
 		out = id
+		if params.Audit != nil {
+			return appendIdentityAudit(tx, params.Name, *params.Audit)
+		}
 		return nil
 	})
 	if err != nil {
@@ -205,6 +217,39 @@ func (s *SQLStore) SetIdentityDisabled(ctx context.Context, name string, disable
 	}
 	if res.RowsAffected == 0 {
 		return domain.Errorf(domain.ErrNotFound, "identity %s", name)
+	}
+	return nil
+}
+
+// SetIdentityExternalMTLS changes only a client's external mTLS eligibility.
+// Check the target kind and record the admin action in the write transaction.
+func (s *SQLStore) SetIdentityExternalMTLS(ctx context.Context, name string, enabled bool, audit domain.AuditEvent) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var m identityModel
+		err := tx.Select("id", "kind").Where("name = ?", name).First(&m).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return domain.Errorf(domain.ErrNotFound, "identity %s", name)
+		}
+		if err != nil {
+			return err
+		}
+		if m.Kind != domain.IdentityKindClient {
+			return domain.Errorf(domain.ErrInvalidArgument, "external mTLS requires a client identity")
+		}
+		if err := tx.Model(&m).Update("external_mtls", b2i(enabled)).Error; err != nil {
+			return err
+		}
+		return appendIdentityAudit(tx, name, audit)
+	})
+}
+
+func appendIdentityAudit(tx *gorm.DB, name string, audit domain.AuditEvent) error {
+	if audit.EventType != "identity.write" || audit.ResourceType != domain.ResourceIdentity ||
+		audit.ResourceKey != name || audit.Decision != "allow" || audit.ActorIdentity == "" {
+		return ErrRequiredAuditUnavailable
+	}
+	if err := appendAudit(tx, audit); err != nil {
+		return ErrRequiredAuditUnavailable
 	}
 	return nil
 }

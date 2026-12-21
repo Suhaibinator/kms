@@ -14,6 +14,7 @@ import (
 
 	"github.com/Suhaibinator/kms/internal/config"
 	"github.com/Suhaibinator/kms/internal/core"
+	"github.com/Suhaibinator/kms/internal/externalmtls"
 	"github.com/Suhaibinator/kms/internal/server/listenertls"
 )
 
@@ -40,12 +41,13 @@ const (
 // The certificate, key and client-CA *contents* are always re-read when TLS
 // is on — operators rotate the files far more often than they change the
 // paths — so a SIGHUP with no config change is the cert-rotation signal. With
-// TLS off the three path settings are ignored like everything else.
+// TLS off the path settings are ignored like everything else.
 var reloadableKeys = []string{
 	"log.level",
 	"security.server_cert_file",
 	"security.server_key_file",
 	"security.client_ca_file",
+	"security.external_mtls_file",
 }
 
 // reloadReporter is the metrics hook for reload outcomes; a nil reporter is
@@ -54,10 +56,10 @@ type reloadReporter interface{ ReloadResult(result string) }
 
 // reloadServe re-resolves the configuration with the startup precedence
 // (flag > env > file > default; a flag-set value therefore never changes) and
-// applies the reloadable subset all-or-nothing: the new file is parsed and
-// validated and the new TLS material is loaded into a local config before
-// anything running is touched. On any error it logs once at error level and
-// returns running unchanged.
+// stages the reloadable settings together. Errors in the main configuration
+// or base TLS material leave the running configuration unchanged. An invalid
+// external trust profile is instead published disabled, so that stale grants
+// cannot survive an otherwise successful reload.
 //
 // It returns the configuration now in effect — running with the reloadable
 // keys taken from the new resolution — for the next reload to diff against.
@@ -92,6 +94,7 @@ func (c *CLI) prepareReload(ctx context.Context, r *settingsResolver, logger *za
 	// new paths, since tls_enabled/mtls_enabled themselves are not reloadable.
 	var (
 		derived           *tls.Config
+		external          *externalmtls.Snapshot
 		certChanged       bool
 		clientCAChanged   bool
 		leafSerial        string
@@ -103,13 +106,16 @@ func (c *CLI) prepareReload(ctx context.Context, r *settingsResolver, logger *za
 		tlsCfg := cfg
 		tlsCfg.Security.TLSEnabled = running.Security.TLSEnabled
 		tlsCfg.Security.MTLSEnabled = running.Security.MTLSEnabled
-		base, err := tlsCfg.BuildServerTLS()
+		base, legacySize, err := tlsCfg.BuildServerTLSWithSize()
 		if err != nil {
 			return running, fmt.Errorf("building TLS config: %w", err)
 		}
 		derived, err = listenertls.Build(base, svc)
 		if err != nil {
 			return running, fmt.Errorf("building listener TLS config: %w", err)
+		}
+		if cfg.Security.ExternalMTLSFile != "" || running.Security.ExternalMTLSFile != "" {
+			external = prepareExternal(ctx, logger, svc, derived, legacySize, cfg.Security.ExternalMTLSFile)
 		}
 		current := holder.Current()
 		previousCertPrint = leafFingerprint(current)
@@ -123,7 +129,7 @@ func (c *CLI) prepareReload(ctx context.Context, r *settingsResolver, logger *za
 
 	// Everything validated: apply.
 	if tlsOn {
-		holder.Swap(derived)
+		holder.SwapExternal(derived, external, svc)
 	}
 	level.SetLevel(cfg.LogLevel())
 
@@ -134,6 +140,7 @@ func (c *CLI) prepareReload(ctx context.Context, r *settingsResolver, logger *za
 		next.Security.ServerCertFile = cfg.Security.ServerCertFile
 		next.Security.ServerKeyFile = cfg.Security.ServerKeyFile
 		next.Security.ClientCAFile = cfg.Security.ClientCAFile
+		next.Security.ExternalMTLSFile = cfg.Security.ExternalMTLSFile
 	} else {
 		applied = reloadableKeys[:1]
 	}

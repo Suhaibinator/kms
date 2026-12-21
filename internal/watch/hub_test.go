@@ -257,6 +257,9 @@ func (f *fakeStore) ListIdentities(context.Context, storage.ListPage) ([]domain.
 	panic("unused")
 }
 func (f *fakeStore) SetIdentityDisabled(context.Context, string, bool) error { panic("unused") }
+func (f *fakeStore) SetIdentityExternalMTLS(context.Context, string, bool, domain.AuditEvent) error {
+	panic("unused")
+}
 func (f *fakeStore) UpdateIdentityTokenHash(context.Context, string, []byte) error {
 	panic("unused")
 }

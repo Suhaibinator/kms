@@ -201,12 +201,17 @@ func (m *memStore) CreateIdentity(_ context.Context, params storage.CreateIdenti
 	if m.identityByNameLocked(params.Name) != nil {
 		return domain.Identity{}, domain.Errorf(domain.ErrAlreadyExists, "identity %s", params.Name)
 	}
+	if params.ExternalMTLS && (params.Audit == nil || m.appendAuditLocked(*params.Audit) != nil) {
+		return domain.Identity{}, storage.ErrRequiredAuditUnavailable
+	}
 	id := &domain.Identity{
-		Name:      params.Name,
-		Kind:      params.Kind,
-		CreatedAt: m.clock(),
-		Namespace: params.Namespace,
-		HasToken:  len(params.TokenHash) > 0,
+		ID:           int64(len(m.identities) + 1),
+		Name:         params.Name,
+		Kind:         params.Kind,
+		CreatedAt:    m.clock(),
+		Namespace:    params.Namespace,
+		HasToken:     len(params.TokenHash) > 0,
+		ExternalMTLS: params.ExternalMTLS,
 	}
 	m.identities = append(m.identities, id)
 	if len(params.TokenHash) > 0 {
@@ -276,6 +281,23 @@ func (m *memStore) SetIdentityDisabled(_ context.Context, name string, disabled 
 		return domain.ErrNotFound
 	}
 	id.Disabled = disabled
+	return nil
+}
+
+func (m *memStore) SetIdentityExternalMTLS(_ context.Context, name string, enabled bool, audit domain.AuditEvent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := m.identityByNameLocked(name)
+	if id == nil {
+		return domain.ErrNotFound
+	}
+	if id.Kind != domain.IdentityKindClient {
+		return domain.ErrInvalidArgument
+	}
+	if err := m.appendAuditLocked(audit); err != nil {
+		return storage.ErrRequiredAuditUnavailable
+	}
+	id.ExternalMTLS = enabled
 	return nil
 }
 
@@ -548,6 +570,10 @@ func (m *memStore) DeleteWithAudit(ctx context.Context, mut storage.DestructiveM
 func (m *memStore) AppendAudit(_ context.Context, ev domain.AuditEvent) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.appendAuditLocked(ev)
+}
+
+func (m *memStore) appendAuditLocked(ev domain.AuditEvent) error {
 	if m.auditErr != nil {
 		return m.auditErr
 	}

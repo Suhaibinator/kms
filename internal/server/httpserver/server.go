@@ -115,6 +115,7 @@ func New(svc *core.Service, cfg Config) (*http.Server, error) {
 	return &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           s.handler(),
+		ConnContext:       withTLSBinding,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -278,13 +279,7 @@ func credentialPresented(r *http.Request) bool {
 // Combination rules and the admin
 // client-certificate requirement live in core, not here.
 func (s *server) authenticate(r *http.Request, ip string) (core.Principal, error) {
-	return s.svc.ResolvePrincipal(r.Context(), core.CredentialInput{
-		Token:      bearerToken(r),
-		PeerCert:   peerCertFromRequest(r),
-		RemoteAddr: ip,
-		UserAgent:  r.UserAgent(),
-		RequestID:  requestIDFrom(r.Context()),
-	})
+	return s.svc.ResolvePrincipal(r.Context(), credentialsForRequest(r, ip, bearerToken(r)))
 }
 
 // peerCertFromRequest returns the leaf client certificate presented on this

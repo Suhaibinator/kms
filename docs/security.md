@@ -322,11 +322,10 @@ sees plain HTTP and the proxy must enforce client certificates itself. See
 ## Proof of identity: the built-in CA and mTLS
 
 A bearer token scopes access but does not prove possession — anyone holding
-the string is the identity. Machine clients therefore authenticate with
-**mTLS client certificates minted by a certificate authority embedded in the
-KMS** (`internal/ca`), and administrators present one in addition to their
-token. The certificate is proof of possession of a private key
-the KMS issued. In an mTLS-only namespace, a stolen
+the string is the identity. Machine clients can use KMS-issued certificates
+or [external workload certificates](#external-workload-certificates).
+Administrators present a built-in certificate in addition to their token.
+In an mTLS-only namespace, a stolen
 database or leaked bearer token does not let an attacker impersonate the
 identity on the wire without its client private key.
 
@@ -381,7 +380,7 @@ merely a live admin session, so a stolen admin token or session cannot bootstrap
 durable new admin credentials. **Revoking** an admin certificate online stays
 allowed — containment must not need host access.
 
-**Mapping a peer certificate to an identity is URI-SAN-only.**
+**Mapping a built-in certificate to an identity is URI-SAN-only.**
 `ca.IdentityFromCert` requires exactly one `kms://identity/<name>` URI SAN and
 returns its `<name>`; the CommonName is cosmetic and is **never** used as a
 fallback, so a certificate lacking the SAN (or carrying more than one) is
@@ -413,6 +412,35 @@ The built-in CA certificate is public: it is served unauthenticated (`GET
 KMS-issued **client** certificates. It is not the SDK's server-trust root: the
 server certificate is operator-provided and clients must trust its issuer
 separately.
+
+## External workload certificates
+
+An operator can configure [external mTLS](external-mtls.md) on TLS listeners.
+Each profile owns an explicit set of trust anchors. All verified paths must
+agree on one profile, and one exact SPIFFE URI must select an enabled
+`client` that an administrator has opted in. KMS trusts the issuer to
+validate workload ownership of that URI. An issuer that can grant arbitrary
+names could impersonate any eligible client mapped under its profile.
+
+The leaf must be valid now, permit signing, explicitly include `clientAuth`
+and have no CA signing privileges. It must contain exactly one canonical
+SPIFFE URI SAN with a workload path. DNS names and subject fields grant no
+identity. A `kms:` URI or a second URI fails verification. This uses
+[SPIFFE IDs](https://github.com/spiffe/spiffe/blob/main/standards/SPIFFE-ID.md)
+with a KMS-specific X.509 profile. In particular, KMS accepts client-only
+and dual-purpose certificates and requires explicit client usage even
+though the [SVID specification](https://github.com/spiffe/spiffe/blob/main/standards/X509-SVID.md)
+permits omitting extended key usage.
+
+The handshake selects the mapping revision. A live connection cannot switch
+identities when a rule changes. KMS rechecks current identity eligibility,
+path expiry, trust withdrawal and denials on each authenticated request and
+at stream reauthorization. A supplied token must verify as the same identity.
+A rejected external certificate cannot fall back to a token. External
+certificates never satisfy the admin admission requirement. They produce no
+`identity_certs` enrollment. Use a [profile denial](external-mtls.md#change-or-revoke-access)
+to block a certificate, or remove the client's opt-in to block every external
+mapping to it.
 
 ## Per-namespace authentication methods
 
@@ -833,7 +861,7 @@ above (real TCP peer address, or `X-Forwarded-For` only if
   certificate and a valid token that name *different* identities. Neither is
   trusted, so the row carries actor type `unknown` and no identity.
 
-A presented credential that fails to verify is recorded as `auth.failure`
+For built-in credentials, KMS records a failed credential as `auth.failure`
 **only when the request is refused**. When the caller presented two
 credentials, one did not verify, and the other admitted it (a machine client
 whose token was rotated but whose certificate is valid; a browser still
@@ -843,6 +871,12 @@ decision `allow`, naming the admitted identity, and metadata
 `{"ignored": "<token|mtls>", "method": "<admitted method>"}`. A successful
 request therefore never reads as a failed login in the audit log, while a
 stale or revoked credential still leaves a trace an operator can act on.
+
+**External mTLS requires auditing.** Registration and opt-in changes commit
+with their audit record. Admission requires a durable `auth.success` row
+even if general auditing is off. External certificate failures remain denied
+if an audit write fails. The [operator guide](external-mtls.md#audit-and-troubleshooting)
+describes trust revisions, certificate fields and unverified TLS claims.
 
 Certificate issuance is audited on both paths: the refused online attempt as
 `identity.cert.issue` `deny` with `{"reason": "admin_target", "channel":

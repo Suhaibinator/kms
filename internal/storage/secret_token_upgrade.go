@@ -8,23 +8,44 @@ import (
 )
 
 // inspectSupportedBaselineDB accepts the current baseline and exact baselines
-// 3 and 4, including baseline 4 before the disconnect index, without changing
+// 3 through 5, including baseline 4 before the disconnect index, without changing
 // operator data. All other baselines remain unsupported.
 func inspectSupportedBaselineDB(db *gorm.DB) (bool, error) {
 	empty, err := inspectBaselineDB(db)
 	if err == nil {
 		return empty, nil
 	}
-	if legacyErr := verifyReleaseBaseline4WithoutDisconnectIndex(db); legacyErr == nil {
-		return false, nil
-	}
-	if legacyErr := verifyReleaseBaseline3(db); legacyErr == nil {
-		return false, nil
-	}
-	if legacyErr := verifyReleaseBaseline4(db); legacyErr == nil {
+	if _, legacyErr := verifyUpgradeSource(db); legacyErr == nil {
 		return false, nil
 	}
 	return false, err
+}
+
+// The stamp selects a verifier. Only an exact physical match permits upgrade.
+func verifyUpgradeSource(db *gorm.DB) (int, error) {
+	var stamps []schemaMigrationModel
+	if err := db.Limit(2).Find(&stamps).Error; err != nil {
+		return 0, err
+	}
+	if len(stamps) != 1 {
+		return 0, incompatibleBaseline("missing or ambiguous schema stamp")
+	}
+	switch version := stamps[0].Version; version {
+	case 3:
+		return version, verifyReleaseBaseline3(db)
+	case 4:
+		if err := verifyReleaseBaseline4(db); err != nil {
+			return version, verifyReleaseBaseline4WithoutDisconnectIndex(db)
+		}
+		return version, nil
+	case 5:
+		return version, verifyReleaseBaselineVersion(db, version)
+	case schemaVersion:
+		// A concurrent opener may have already completed the upgrade.
+		return version, verifyBaselineDB(db)
+	default:
+		return 0, incompatibleBaseline("unsupported schema stamp %d", version)
+	}
 }
 
 func verifyTokenFreeLegacyBaseline(db *gorm.DB) error {
@@ -32,7 +53,7 @@ func verifyTokenFreeLegacyBaseline(db *gorm.DB) error {
 	if err != nil {
 		return incompatibleBaseline("cannot inspect schema: %v", err)
 	}
-	expected, err := referenceSchema(true)
+	expected, err := referenceSchema(1)
 	if err != nil {
 		return err
 	}
@@ -61,62 +82,72 @@ func verifyTokenFreeLegacyBaseline(db *gorm.DB) error {
 	return nil
 }
 
-func upgradeSecretTokenSchema(db *gorm.DB) error {
-	return upgradeReleaseSessionsWithVerifier(db, verifyBaselineDB)
+func upgradeBaseline(db *gorm.DB) error {
+	return upgradeBaselineWithVerifier(db, verifyBaselineDB)
 }
 
-func upgradeReleaseSessionsWithVerifier(db *gorm.DB, verify func(*gorm.DB) error) error {
+func upgradeBaselineWithVerifier(db *gorm.DB, verify func(*gorm.DB) error) error {
 	if err := verifyBaselineDB(db); err == nil {
 		return nil
 	}
 	return db.Transaction(func(tx *gorm.DB) error {
 		// Validate the historical schema inside the transaction before any writes.
-		baseline4 := verifyReleaseBaseline4(tx) == nil || verifyReleaseBaseline4WithoutDisconnectIndex(tx) == nil
-		if !baseline4 {
-			if err := verifyReleaseBaseline3(tx); err != nil {
-				return err
-			}
-		}
-		var sessionColumns []string
-		if baseline4 {
-			columns, err := tx.Migrator().ColumnTypes(&releaseSessionModel{})
-			if err != nil {
-				return err
-			}
-			for _, column := range columns {
-				sessionColumns = append(sessionColumns, "`"+column.Name()+"`")
-			}
-			// Rebuild using canonical DDL: SQLite ALTER ADD COLUMN rewrites SQL
-			// differently from fresh creation, which would fail exact verification.
-			if err := tx.Exec("CREATE TABLE release_sessions_baseline_upgrade AS SELECT * FROM release_sessions").Error; err != nil {
-				return err
-			}
-			if err := tx.Migrator().DropTable(&releaseSessionModel{}); err != nil {
-				return err
-			}
-		}
-		if err := tx.AutoMigrate(&releaseSessionModel{}, &releaseTargetDeliveryModel{}, &releaseSessionEventModel{}); err != nil {
+		version, err := verifyUpgradeSource(tx)
+		if err != nil || version == schemaVersion {
 			return err
 		}
-		if baseline4 {
-			columns := strings.Join(sessionColumns, ",")
-			if err := tx.Exec("INSERT INTO release_sessions (" + columns + ") SELECT " + columns + " FROM release_sessions_baseline_upgrade").Error; err != nil {
-				return err
-			}
-			// Pre-ledger event identities cannot be verified. Fence those sequences
-			// so replay cannot manufacture new historical applied evidence.
-			if err := tx.Exec("UPDATE release_sessions SET pruned_ack_sequence = last_ack_sequence").Error; err != nil {
-				return err
-			}
-			if err := tx.Exec("DROP TABLE release_sessions_baseline_upgrade").Error; err != nil {
+		if version < 5 {
+			if err := upgradeReleaseSessions(tx, version == 4); err != nil {
 				return err
 			}
 		}
-		if err := tx.Model(&schemaMigrationModel{}).Where("version IN ?", []int{3, 4}).Update("version", schemaVersion).Error; err != nil {
+		if err := tx.Exec(addExternalMTLSColumn).Error; err != nil {
+			return fmt.Errorf("add external mTLS eligibility: %w", err)
+		}
+		if err := tx.Model(&schemaMigrationModel{}).Where("version = ?", version).Update("version", schemaVersion).Error; err != nil {
 			return err
 		}
 		return verify(tx)
 	})
+}
+
+func upgradeReleaseSessions(tx *gorm.DB, baseline4 bool) error {
+	var sessionColumns []string
+	if baseline4 {
+		columns, err := tx.Migrator().ColumnTypes(&releaseSessionModel{})
+		if err != nil {
+			return err
+		}
+		for _, column := range columns {
+			sessionColumns = append(sessionColumns, "`"+column.Name()+"`")
+		}
+		// Rebuild using canonical DDL: SQLite ALTER ADD COLUMN rewrites SQL
+		// differently from fresh creation, which would fail exact verification.
+		if err := tx.Exec("CREATE TABLE release_sessions_baseline_upgrade AS SELECT * FROM release_sessions").Error; err != nil {
+			return err
+		}
+		if err := tx.Migrator().DropTable(&releaseSessionModel{}); err != nil {
+			return err
+		}
+	}
+	if err := tx.AutoMigrate(&releaseSessionModel{}, &releaseTargetDeliveryModel{}, &releaseSessionEventModel{}); err != nil {
+		return err
+	}
+	if baseline4 {
+		columns := strings.Join(sessionColumns, ",")
+		if err := tx.Exec("INSERT INTO release_sessions (" + columns + ") SELECT " + columns + " FROM release_sessions_baseline_upgrade").Error; err != nil {
+			return err
+		}
+		// Pre-ledger event identities cannot be verified. Fence those sequences
+		// so replay cannot manufacture new historical applied evidence.
+		if err := tx.Exec("UPDATE release_sessions SET pruned_ack_sequence = last_ack_sequence").Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("DROP TABLE release_sessions_baseline_upgrade").Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Compare the full physical baseline before permitting any upgrade writes.
@@ -129,9 +160,9 @@ func verifyReleaseBaseline4(db *gorm.DB) error {
 }
 
 func releaseBaselineSchema(version int) ([]baselineSchemaObject, error) {
-	current, err := referenceBaselineSchema()
-	if err != nil {
-		return nil, err
+	current, err := referenceSchema(version)
+	if err != nil || version >= 5 {
+		return current, err
 	}
 	expected := make([]baselineSchemaObject, 0, len(current))
 	for _, obj := range current {

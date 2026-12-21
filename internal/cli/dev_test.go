@@ -293,6 +293,15 @@ func TestDevServesTheSeededDemo(t *testing.T) {
 	}
 }
 
+func TestDevClearsExternalTrust(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "server.yaml")
+	writeFile(t, configPath, "security:\n  external_mtls_file: /etc/kms/workloads.yaml\n")
+	run := startDev(t, []string{"--config", configPath}, "--no-seed")
+	if !strings.Contains(run.stderr.String(), "external_mtls_configured=false") {
+		t.Error("dev must clear external trust inherited from server settings")
+	}
+}
+
 // TestDevNoSeedStartsEmpty: --no-seed still gives a working server and an
 // admin, but nothing has been created in it.
 func TestDevNoSeedStartsEmpty(t *testing.T) {

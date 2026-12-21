@@ -85,6 +85,10 @@ method families are:
 
 ### Package root: references, errors, secrets, and transport
 
+For [external mTLS](external-mtls.md), pass the mounted workload certificate,
+key and KMS server CA to `mtlsFromFiles`. It reads the files once. After a
+renewal, [recreate credentials and the client](external-mtls.md#renew-the-workload-certificate).
+
 | Export | Kind and purpose |
 |---|---|
 | `NamespaceRef`, `ResourceRef`, `VersionRef` | Types for explicit namespaces, fully qualified keys, and mutually normalized version/label selection. |

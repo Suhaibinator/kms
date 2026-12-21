@@ -51,10 +51,13 @@ export function methodLabel(method: AuthMethod): string {
   return method === "mtls" ? "mTLS" : "token";
 }
 
-/** Whether an identity holds a live credential of this method. */
+/** Include opted-in clients even after a rule changes. Open connections
+ * keep their original mapping until reconnect or explicit revocation. */
 export function identityUsesMethod(identity: Identity, method: AuthMethod): boolean {
   if (identity.disabled) return false;
-  return method === "token" ? Boolean(identity.has_token) : validCertCount(identity) > 0;
+  return method === "token"
+    ? Boolean(identity.has_token)
+    : Boolean(identity.external_mtls) || validCertCount(identity) > 0;
 }
 
 /**

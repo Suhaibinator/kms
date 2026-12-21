@@ -119,6 +119,121 @@ afterEach(() => {
 });
 
 describe("identity onboarding", () => {
+  it("registers an external client, checks its exact mapping and verifies from the workload", async () => {
+    mocks.namespaces = [namespace(["mtls", "token"])];
+    const status = vi.spyOn(api, "externalMTLS").mockResolvedValue({
+      revision: "rev1",
+      anchors: [{ name: "cluster-prod", mappings: [] }],
+    });
+    const register = vi
+      .spyOn(api, "createIdentity")
+      .mockResolvedValue({ identity: identity("billing-api", { external_mtls: true }) });
+    const dialog = await openWizard();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Application identity name" }), {
+      target: { value: "billing-api" },
+    });
+    await selectApplication(dialog);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Continue to authentication" }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /Bearer token/ }));
+    fireEvent.click(screen.getByRole("checkbox", { name: /External CA/ }));
+    await screen.findByText("Pending mapping");
+    expect(screen.getByRole("checkbox", { name: /mTLS client certificate/ })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /Bearer token/ })).not.toBeChecked();
+    expect(screen.queryByLabelText("Certificate lifetime (days)")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Register client" }));
+    const setup = within(
+      await screen.findByRole("dialog", { name: "External mTLS — billing-api" }),
+    );
+    expect(register).toHaveBeenCalledWith({
+      name: "billing-api",
+      kind: "client",
+      namespace: { env: "prod", app: "billing" },
+      auth_methods: ["external-mtls"],
+      cert_ttl_seconds: 0,
+    });
+    expect(screen.queryByText("Save credentials")).toBeNull();
+    expect(setup.queryByRole("button", { name: /download/i })).toBeNull();
+    expect(setup.getByText(/External mTLS enabled/)).toBeVisible();
+    expect(mocks.toast.success).not.toHaveBeenCalled();
+    const field = setup.getByRole("textbox", { name: "Certificate URI" });
+    fireEvent.change(field, { target: { value: "spiffe://example.org/ns/../sa/api" } });
+    expect(field).toHaveAttribute("aria-invalid", "true");
+    expect(setup.queryByRole("button", { name: "Copy mapping" })).toBeNull();
+    const uri = "spiffe://example.org/ns/billing/sa/api";
+    fireEvent.change(field, { target: { value: uri } });
+    expect(setup.getByText(/# Add under mappings for cluster-prod/)).toHaveTextContent(
+      `- uri: "${uri}" identity: "billing-api"`,
+    );
+    expect(setup.getByRole("button", { name: "Copy mapping" })).toBeEnabled();
+    fireEvent.click(setup.getByRole("button", { name: "Verify connection" }));
+    expect(setup.getByText(/parameter-store whoami/)).toHaveTextContent(
+      "-u KMS_TOKEN -u KMS_TOKEN_FILE",
+    );
+    status.mockResolvedValue({
+      revision: "rev2",
+      anchors: [
+        {
+          name: "cluster-prod",
+          mappings: [
+            {
+              uri,
+              identity: "billing-api",
+              last_serial: "ac15",
+              last_success_unix_ms: 1_770_000_000_000,
+            },
+          ],
+        },
+      ],
+    });
+    fireEvent.click(setup.getByRole("button", { name: "Refresh mappings" }));
+    expect(await setup.findByText("Configured")).toBeVisible();
+    expect(setup.getByText("ac15")).toBeVisible();
+    fireEvent.click(setup.getByRole("button", { name: "Back" }));
+    expect(setup.getByRole("textbox", { name: "Certificate URI" })).toHaveValue(uri);
+    expect(setup.getByText(/already maps to this client/)).toBeVisible();
+    expect(setup.queryByRole("button", { name: "Copy mapping" })).toBeNull();
+  });
+
+  it("requires reviewing mappings before enabling and permits revocation during an outage", async () => {
+    mocks.namespaces = [namespace(["mtls"])];
+    const disabled = identity("billing-api");
+    const enabled = { ...disabled, external_mtls: true };
+    vi.mocked(api.listIdentities)
+      .mockResolvedValueOnce({ identities: [disabled], next_page_token: "" })
+      .mockResolvedValue({ identities: [enabled], next_page_token: "" });
+    const status = vi.spyOn(api, "externalMTLS").mockRejectedValue(new Error("unavailable"));
+    const toggle = vi.spyOn(api, "setIdentityExternalMTLS").mockResolvedValue({});
+    render(<IdentitiesPage />);
+    async function manage() {
+      fireEvent.click(await screen.findByRole("button", { name: "More actions for billing-api" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "External mTLS" }));
+      return within(await screen.findByRole("dialog", { name: "External mTLS — billing-api" }));
+    }
+    const review = await manage();
+    await review.findByText(/Could not check external mappings/);
+    const enable = review.getByRole("button", { name: "Enable external mTLS" });
+    expect(enable).toBeDisabled();
+    const uri = "spiffe://example.org/ns/billing/sa/api";
+    status.mockResolvedValueOnce({
+      revision: "rev1",
+      anchors: [{ name: "cluster-prod", mappings: [{ uri, identity: "billing-api" }] }],
+    });
+    fireEvent.click(review.getByRole("button", { name: "Refresh mappings" }));
+    await review.findByText(uri);
+    fireEvent.click(enable);
+    await waitFor(() => expect(toggle).toHaveBeenCalledWith("billing-api", true));
+    await review.findByRole("button", { name: "Verify connection" });
+    fireEvent.click(review.getAllByRole("button", { name: "Close" })[0]);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const current = await manage();
+    await current.findByText(/Could not check external mappings/);
+    fireEvent.click(current.getByRole("button", { name: "Disable external mTLS" }));
+    const confirm = within(await screen.findByRole("dialog", { name: "Disable external mTLS?" }));
+    expect(toggle).toHaveBeenCalledTimes(1);
+    fireEvent.click(confirm.getByRole("button", { name: "Disable external mTLS" }));
+    await waitFor(() => expect(toggle).toHaveBeenCalledWith("billing-api", false));
+  });
+
   it("allows dotted identity filenames while rejecting path-like ZIP entries", () => {
     expect(() =>
       createStoredZip([
@@ -212,6 +327,7 @@ describe("identity onboarding", () => {
     const authDialog = screen.getByRole("dialog", {
       name: "New identity — authentication",
     });
+    expect(within(authDialog).queryByRole("checkbox", { name: /External CA/ })).toBeNull();
     expect(within(authDialog).getByRole("checkbox", { name: /Bearer token/ })).toBeChecked();
     expect(within(authDialog).getByRole("checkbox", { name: /Bearer token/ })).toHaveAttribute(
       "aria-disabled",
@@ -1199,6 +1315,10 @@ describe("SDK identity handoff", () => {
     fireEvent.click(within(dialog).getByRole("button", { name: "Continue to authentication" }));
     expect(screen.getByRole("checkbox", { name: /Bearer token/ })).toBeChecked();
     expect(screen.getByRole("checkbox", { name: /mTLS client certificate/ })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /External CA/ })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
   });
 
   it.each([

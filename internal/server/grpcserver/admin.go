@@ -329,6 +329,43 @@ func (h *adminServer) ListIdentities(ctx context.Context, req *kmsv1.ListIdentit
 	return &kmsv1.ListIdentitiesResponse{Identities: out, NextPageToken: next}, nil
 }
 
+func (h *adminServer) SetIdentityExternalMTLS(ctx context.Context, req *kmsv1.SetIdentityExternalMTLSRequest) (*kmsv1.SetIdentityExternalMTLSResponse, error) {
+	pr, err := requirePrincipal(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if req.Enabled == nil {
+		return nil, h.s.mapErr(ctx, domain.Errorf(domain.ErrInvalidArgument, "enabled is required"))
+	}
+	if err := h.s.svc.SetIdentityExternalMTLS(ctx, pr, req.GetName(), req.GetEnabled()); err != nil {
+		return nil, h.s.mapErr(ctx, err)
+	}
+	return &kmsv1.SetIdentityExternalMTLSResponse{}, nil
+}
+
+func (h *adminServer) GetExternalMTLSStatus(ctx context.Context, _ *kmsv1.GetExternalMTLSStatusRequest) (*kmsv1.GetExternalMTLSStatusResponse, error) {
+	pr, err := requirePrincipal(ctx)
+	if err != nil {
+		return nil, err
+	}
+	status, err := h.s.svc.ExternalMTLSStatus(ctx, pr)
+	if err != nil {
+		return nil, h.s.mapErr(ctx, err)
+	}
+	out := &kmsv1.GetExternalMTLSStatusResponse{Revision: status.Revision, Error: status.Error}
+	for _, anchor := range status.Anchors {
+		a := &kmsv1.ExternalMTLSAnchorStatus{Name: anchor.Name, Error: anchor.Error}
+		for _, mapping := range anchor.Mappings {
+			a.Mappings = append(a.Mappings, &kmsv1.ExternalMTLSMappingStatus{
+				Uri: mapping.URI, Identity: mapping.Identity,
+				LastSuccessUnixMs: mapping.LastSuccessUnixMS, LastSerial: mapping.LastSerial,
+			})
+		}
+		out.Anchors = append(out.Anchors, a)
+	}
+	return out, nil
+}
+
 func (h *adminServer) RevokeIdentity(ctx context.Context, req *kmsv1.RevokeIdentityRequest) (*kmsv1.RevokeIdentityResponse, error) {
 	pr, err := requirePrincipal(ctx)
 	if err != nil {

@@ -6,6 +6,10 @@ For the encryption and authorization design behind these procedures, see
 [`security.md`](security.md). For the HTTP API the frontend uses, see
 [`http-api.md`](http-api.md).
 
+**Upgrading an existing installation?** Read the
+[baseline 6 backup and upgrade steps](migration.md#upgrade-to-baseline-6-for-external-mtls)
+before starting the new binary, even if you leave external mTLS off.
+
 > **Status note.** Every command below matches the CLI implemented in
 > `internal/cli`. The offline commands (`init`, `check`, `backup`,
 > `restore`, `create-admin`, `rotate-admin`, `rotate-kek`, `import`) operate directly on the
@@ -119,11 +123,12 @@ storage:
 security:
   tls_enabled: true
   # Built-in-CA client certificates work whenever TLS is enabled. Set this
-  # only to add a separate operator-supplied client CA to the gRPC trust pool.
+  # only to add a separate operator-supplied client CA to the TLS trust pool.
   mtls_enabled: false
   server_cert_file: "/etc/parameter-store/tls/server.crt"
   server_key_file: "/etc/parameter-store/tls/server.key"
   client_ca_file: ""
+  external_mtls_file: ""
   trust_proxy_headers: false
   # Admins must present a built-in-CA client certificate *and* their bearer
   # token. Default true; relaxed at startup with a warning while tls_enabled
@@ -171,10 +176,11 @@ log:
 | `KMS_SERVER_CERT_FILE` | `--server-cert-file` | `security.server_cert_file` |
 | `KMS_SERVER_KEY_FILE` | `--server-key-file` | `security.server_key_file` |
 | `KMS_CLIENT_CA_FILE` | `--client-ca-file` | `security.client_ca_file` — the CA the **server** verifies client certificates against, not a client's `--ca` trust bundle |
+| `KMS_EXTERNAL_MTLS_FILE` | `--external-mtls-file` | `security.external_mtls_file` — path to [external CA profiles, mappings and denials](external-mtls.md), empty by default. Requires TLS. |
 | `KMS_TRUST_PROXY_HEADERS` | `--trust-proxy-headers` | `security.trust_proxy_headers` (parsed with `strconv.ParseBool`) — honor `X-Forwarded-For` for the rate-limit key and audit source IP, and `X-Forwarded-Host` for the same-origin check; enable only behind a trusted reverse proxy (see [TLS and mTLS](#tls-and-mtls)) |
 | `KMS_ADMIN_REQUIRE_CLIENT_CERT` | `--admin-require-client-cert` | `security.admin_require_client_cert` (parsed with `strconv.ParseBool`) — **default `true`**; admins must present a built-in-CA client certificate in addition to their bearer token; relaxed with a warning while `tls_enabled` is false (see [Admin credentials and browser setup](#admin-credentials-and-browser-setup)) |
 | `KMS_FRONTEND_ENABLED` | `--frontend-enabled` | `frontend.enabled` |
-| `KMS_AUDIT_ENABLED` | `--audit-enabled` | `audit.enabled` — controls general-purpose auditing; binding-management mutation and cohort-preview audits remain mandatory and fail closed |
+| `KMS_AUDIT_ENABLED` | `--audit-enabled` | `audit.enabled` controls general-purpose auditing. Binding-management mutations, cohort previews and [external mTLS events](external-mtls.md#audit-and-troubleshooting) retain mandatory auditing. |
 | `KMS_AUDIT_RETAIN_DURATION` | `--audit-retain-duration` | `audit.retain_duration` (duration) — **default `0`**, which keeps audit rows forever |
 | `KMS_AUDIT_ARCHIVE_DIR` | `--audit-archive-dir` | `audit.archive_dir` — directory receiving a JSONL copy of audit rows before they are retired; empty discards them. Requires `audit.retain_duration` above 0 |
 | `KMS_METRICS_ENABLED` | `--metrics-enabled` | `metrics.enabled` (parsed with `strconv.ParseBool`) — **default `true`**; serve Prometheus metrics on `/metrics` |
@@ -203,12 +209,12 @@ match:
 config.yaml:12: unknown key storage.sqlite_pth (did you mean storage.sqlite_path?)
 ```
 
-`Config.Validate()` enforces: both listen addresses set; `sqlite_path` set;
-`mtls_enabled` requires `tls_enabled`; `tls_enabled` requires
-`server_cert_file`/`server_key_file` to exist; `mtls_enabled` requires
-`client_ca_file` to exist; every `server.verify_defaults.*` budget is
-positive and `mismatch_budget_per_hour` is at least 300; and every
-`watch.*` duration or row/version count is positive.
+`Config.Validate()` requires both listen addresses and `sqlite_path`.
+Setting `mtls_enabled` or a nonempty `external_mtls_file` requires
+`tls_enabled`. TLS requires the server certificate and key files to exist.
+The `mtls_enabled` flag additionally requires an existing `client_ca_file`.
+Every `server.verify_defaults.*` budget and `watch.*` duration or count must
+be positive. The minimum `mismatch_budget_per_hour` is 300.
 
 `admin_require_client_cert: true` together with `tls_enabled: false` is
 deliberately **not** a validation error. The requirement is unenforceable
@@ -264,8 +270,11 @@ KMS_MASTER_PASSPHRASE: set
 The `SOURCE` column is one of `default`, `file <key>`, `env <VAR>`, or
 `flag --<name>`; a setting whose effective value is empty prints as `""`.
 
-`config validate` resolves the same way and then runs the same checks `serve`
-does, including that the referenced TLS certificate and key files exist:
+`config validate` checks the resolved settings and existence of the TLS
+certificate and key files. With `security.external_mtls_file` set it also
+checks the external profiles, rules and CA files. An invalid profile fails
+validation even though `serve` can isolate that profile and keep running.
+Verify identity eligibility against the live server after deployment.
 
 ```text
 $ parameter-store config validate --config /etc/parameter-store/config.yaml
@@ -286,8 +295,10 @@ reminder of the resolution order.
 
 ## Connect a production application with mTLS
 
-Use one KMS identity and one client certificate/key pair per consuming
-application. Before issuing anything, distinguish the four certificate roles:
+For a Kubernetes workload using cert-manager, follow the
+[external mTLS runbook](external-mtls.md). For a KMS-issued credential,
+use one KMS identity and one client certificate/key pair per consuming
+application. The four certificate roles below apply to this built-in path.
 
 | Certificate role | Created and stored by | Used for |
 |---|---|---|
@@ -684,7 +695,9 @@ track:
 | `admin identity rotate` | `{name, token}` |
 | `admin identity revoke` | `{name, revoked}` |
 | `admin identity revoke-cert`, `admin-cert revoke` | `{name, serial, revoked}` |
-| `admin identity list` | items of `{name, kind, namespace, has_token, cert_count, disabled}` |
+| `admin identity list` | items of `{name, kind, namespace, has_token, cert_count, disabled, external_mtls}`. The CLI omits `external_mtls` when false. |
+| `admin identity external-mtls` | `{name, external_mtls}` |
+| `admin external-mtls status` | `{revision, error, anchors}`. Each anchor has `{name, error, mappings}`. Each mapping has `{uri, identity, last_success, last_serial}`. Errors and serials are optional. `last_success` is an RFC 3339 time or `null`. |
 | `admin-cert list` | items of `{serial, fingerprint, state, expires_at, issued_at}` — `state` is `valid`, `revoked`, or `expired` |
 | `admin policy create` | `{name, subject, allow, deny}` |
 | `admin policy list` | items of that same object |
@@ -1041,12 +1054,14 @@ built-in client issuer's certificate is public.
 | `admin namespace update` | `--env ENV`, `--app APP`, `--description`, `--auth-methods` | **Full replace** of the description and allowed auth methods. |
 | `admin namespace delete` | `--env ENV`, `--app APP`, `--yes` | Delete an **empty** namespace (no parameters, secrets, or bound identities) and retire its environment-scoped release/subscriber history. **Confirms by retyping `ENV/APP`** before the server is contacted. |
 | `admin namespace list` | — | Table of namespaces with allowed auth methods and parameter/secret counts. |
-| `admin identity create NAME` | `--kind client\|admin` (default `client`), `--namespace env/app`, `--auth mtls\|token\|both` (default `mtls`), `--ttl 90d` (or e.g. `720h`), `--out DIR` | Create an identity. Mints a token and/or a one-time PEM cert bundle per `--auth`; with `--out DIR` writes `NAME.crt` (0644) and `NAME.key` (0600), otherwise prints them once — so `--out` is required whenever `--output json` would mint a certificate. |
+| `admin identity create NAME` | `--kind client\|admin` (default `client`), `--namespace env/app`, `--auth mtls\|token\|both\|external-mtls` (default `mtls`), `--ttl 90d`, `--out DIR` | Create an identity. `external-mtls` registers a client without minting credentials. Omit `--ttl` and `--out` for this mode. For built-in issuance, `--out DIR` writes `NAME.crt` (0644) and `NAME.key` (0600). It is required whenever `--output json` would mint a certificate. |
+| `admin identity external-mtls NAME` | `enable\|disable` | Change an existing client's eligibility for external mapping. Its local credentials stay unchanged. |
+| `admin external-mtls status` | — | Inspect the loaded revision, anchors, mappings and errors. |
 | `admin identity issue-cert NAME` | `--ttl`, `--out DIR` | Mint an **additional** client certificate for an existing identity (for overlap rollover). |
 | `admin identity revoke-cert NAME` | `--serial` (required), `--yes` | Revoke one certificate by serial. **Confirms by retyping `NAME`.** |
 | `admin identity rotate NAME` | — | Rotate a token identity's bearer token (printed once). |
 | `admin identity revoke NAME` | `--yes` | Disable an identity; **all** of its certificates become invalid. **Confirms by retyping `NAME`.** |
-| `admin identity list` | — | Table: name, kind, namespace, has-token, cert count, disabled. |
+| `admin identity list` | — | Shows name, kind, namespace, token status, local certificate count, disabled state and external mTLS eligibility. |
 | `admin policy create NAME` | `--subject IDENTITY` (or `*`), `--allow OP@ENV/APP` (repeatable), `--deny OP@ENV/APP` (repeatable) | Create a namespace-level policy. Either label may be `*`; a bare `OP` means every namespace. Operations and labels are validated by the server (`policy.ValidateRules`). |
 | `admin policy list` | `--page-size` | Table: name, subject, allow rules, deny rules (`op@env/app`). |
 | `admin policy delete NAME` | — | Delete a policy. |
@@ -1063,11 +1078,12 @@ runs offline and is in the table above. Any identity holding the delegated
 `admin:audit:read` operation can run `list` and `export` too, and sees only the
 rows its policy and the namespace's authentication-method boundary admit.
 
-`--ttl` accepts a Go duration (`720h`) or a bare day count (`90d`); omitting
-it uses the server's 90-day default. `--auth-methods` and `--auth` values are
-`mtls` and/or `token`. An admin-kind identity always receives a bearer token;
-requesting `mtls` for an admin adds a certificate rather than replacing that
-token. Tokens and certificate private keys are shown exactly once and are
+`--ttl` accepts a Go duration (`720h`) or a bare day count (`90d`).
+Omitting it uses the server's 90-day default for built-in issuance. Namespace
+`--auth-methods` values remain `mtls` and/or `token`. The `external-mtls` option
+is specific to client registration and authenticates as `mtls`. An admin
+receives a bearer token. Issue its certificate offline with `admin-cert issue`.
+Tokens and certificate private keys are shown exactly once and are
 never retrievable again. `admin namespace`/`identity` map onto
 the `AdminService` RPCs; see the [built-in CA runbook](#built-in-ca-and-client-certificates)
 below for the certificate lifecycle these commands drive.
@@ -1697,8 +1713,8 @@ end in the [managed Go configuration operator workflow](managed-go-configuration
 On `serve`, the process (`internal/cli/serve.go`):
 
 1. Loads and validates config, logs the redacted summary.
-2. Opens SQLite (`storage.Open`) — this materializes an empty database or
-   verifies the exact current baseline before any other startup work.
+2. Opens SQLite (`storage.Open`) to create a fresh database, verify the
+   current schema or [upgrade a supported predecessor](migration.md#upgrade-to-baseline-6-for-external-mtls).
 3. Constructs the core service (not yet ready — no keyring attached).
 4. **Acquires the master key** (below) and attaches it to the service,
    which is what flips readiness on.
@@ -1716,8 +1732,8 @@ On `serve`, the process (`internal/cli/serve.go`):
    [Admin credentials and browser setup](#admin-credentials-and-browser-setup)).
 8. Starts the gRPC listener (via `cli.GRPCFactory`, wired in
    `cmd/parameter-store/main.go` to `internal/server/grpcserver`), then the
-   HTTP listener. Both accept — but never demand — a certificate from the
-   built-in CA.
+   HTTP listener. Both accept optional client certificates from the
+   built-in CA and configured client trust anchors.
 9. Blocks on signals. `SIGINT` and `SIGTERM` shut down: gRPC graceful stop is
    capped at 10 s before active streams are forced closed; HTTP shutdown uses
    a 20 s overall context; then the watch hub stops and the store closes.
@@ -1832,6 +1848,7 @@ kill -HUP "$(pidof parameter-store)"        # or send it directly
 | `log.level` | The running logger's level changes for every line from then on. |
 | `security.server_cert_file`, `security.server_key_file` | The keypair is re-read from disk and served to the next handshake, on both listeners. |
 | `security.client_ca_file` | The client-CA trust pool is rebuilt and governs the next handshake. |
+| `security.external_mtls_file` | Re-read all external profiles and CA bundles. Mapping changes apply at the next handshake. Revocation and trust withdrawal apply at the next request or stream check. |
 
 The certificate, key and CA **contents** are re-read on every reload while TLS
 is on, whether or not the paths changed — operators rotate the files far more
@@ -1853,10 +1870,8 @@ log line:
   listeners and the database are bound for the process lifetime.
 - `encryption.kek_file` — the master key changes only through
   [`rotate-kek`](#kek-rotation).
-- `security.tls_enabled`, `security.mtls_enabled` — these pick
-  `ListenAndServe` versus `ListenAndServeTLS` at start. Turning TLS on or off
-  is a restart. With TLS off the three `security.*_file` settings are ignored
-  as well: there is no certificate on the listeners to replace.
+- `security.tls_enabled`, `security.mtls_enabled` — changing these switches
+  requires a restart. With TLS off the server cannot activate external trust.
 - `security.trust_proxy_headers`, `frontend.enabled` — wired into the HTTP
   server when it is constructed.
 - `security.admin_require_client_cert`, `audit.enabled` — privilege-boundary
@@ -1866,20 +1881,21 @@ log line:
 - `watch.*`, `server.verify_defaults.*` — read once, into the watch hub and the
   service's per-identity budgets.
 
-### All or nothing
+### When a reload fails
 
-The new file is parsed, validated, and the new TLS material fully loaded into a
-local configuration **before** anything running is touched. If any step fails,
-the server logs exactly one line at `error` level with the reason:
+The server validates the main file, serving keypair and `client_ca_file`
+before applying a reload. If these checks fail, the log includes the reason
+and this message.
 
 ```text
 configuration reload failed; running configuration unchanged
 ```
 
-and nothing changes — not the log level, not the certificate the listeners
-serve, not the configuration the next reload will diff against. A truncated
-certificate, a mismatched key, an unknown key in the YAML or a value that fails
-`Config.Validate()` is a failed reload, never a broken listener.
+The previous configuration stays in effect. The separate external trust
+file has a stricter failure rule. An invalid profile disables its external
+access. A document that cannot be read or parsed disables all external
+access. Inspect `admin external-mtls status`, repair the file and reload.
+See [external trust changes](external-mtls.md#change-or-revoke-access).
 
 ### Precedence on reload is the startup precedence
 
@@ -1917,10 +1933,9 @@ An empty `changed` together with `server_certificate_changed: true` is the
 normal picture for a certificate rotation: the config file did not change, the
 bytes behind it did.
 
-**No audit event is written for a reload.** A signal carries no principal, so
-there is no identity to attribute the change to; these two log lines are the
-record, and host access — which is what it takes to send the signal or edit the
-file — is the control.
+Ordinary reloads are recorded in the server log. External trust changes also
+produce [audit events](external-mtls.md#audit-and-troubleshooting). A signal
+carries no human identity, so retain deployment history for attribution.
 
 ### Rotating the server certificate
 
@@ -1956,12 +1971,13 @@ the certificate and the verification state they negotiated:
 
 - Rotating the server certificate does not disturb in-flight requests or open
   watch streams.
-- Rotating the client CA does **not** evict established mTLS connections. A
-  client whose authority you just removed keeps its current connection until it
-  reconnects; restart the service to force that.
-- Watch streams re-authorise the *identity* on every heartbeat — a disabled
-  identity, a revoked certificate or a rotated token ends the stream — but they
-  do not re-verify the chain against the new pool.
+- Changing the transport-only `client_ca_file` affects new handshakes.
+- External mapping edits take effect on reconnect. To cut off an external
+  client on an open connection, remove its opt-in, withdraw its trusted root
+  or [apply a denial](external-mtls.md#change-or-revoke-access). KMS rechecks
+  these controls at the next authenticated request or stream check.
+- Watches reauthorize on heartbeat. Disabling an identity or revoking the
+  certificate the stream used closes it at that check.
 
 ### Foreground runs survive a hangup
 
@@ -1981,6 +1997,7 @@ security:
   server_cert_file: "/etc/parameter-store/tls/server.crt"
   server_key_file: "/etc/parameter-store/tls/server.key"
   client_ca_file: ""   # set only for an additional operator client CA
+  external_mtls_file: ""  # path to workload CA profiles and rules
   trust_proxy_headers: false
   admin_require_client_cert: true
 ```
@@ -1990,8 +2007,8 @@ The **server certificate is operator-provided** (`server_cert_file` /
 server's serving certificate. `tls_enabled` alone terminates TLS on both
 listeners with that certificate (`Config.BuildServerTLS`, minimum TLS 1.2).
 
-**Client-certificate authentication uses the built-in CA and does not require
-`mtls_enabled`.** Whenever TLS is on, **both** listeners add the built-in CA
+**Built-in certificate authentication works with `mtls_enabled: false`.**
+Whenever TLS is on, **both** listeners add the built-in CA
 to their client-CA pool and switch to `tls.VerifyClientCertIfGiven`
 (`internal/server/listenertls`) — so a client presenting a certificate the
 built-in CA issued authenticates by mTLS, while token-only clients, presenting
@@ -2004,14 +2021,11 @@ decide who is admitted.
 `mtls_enabled` (which requires `tls_enabled` and a `client_ca_file`, both
 checked to exist at config-validation time) adds an **operator-supplied** CA to
 the listeners' TLS trust pool alongside the built-in one. Certificate
-presentation
-stays optional either way (`VerifyClientCertIfGiven`, not require-and-verify).
-However, TLS trust alone does not create a KMS identity: certificate auth also
-requires the `kms://identity/<name>` SAN and a matching `identity_certs` row.
-The current public issuance API creates those rows only for built-in-CA
-certificates, so an external CA is not independently usable for identity auth
-without a separate provisioning mechanism. Do not enable `mtls_enabled` merely
-to use the built-in CA.
+presentation stays optional. The `client_ca_file` alone grants no KMS
+identity. For [external workload authentication](external-mtls.md), set
+`security.external_mtls_file` independently of `mtls_enabled`. Both listeners
+use the same profiles and exact SPIFFE URI rules. Built-in leaves still need
+the `kms://identity/<name>` SAN and a matching `identity_certs` enrollment.
 
 **The embedded HTTP/frontend listener asks for a client certificate too.** It
 derives its TLS config from the same `listenertls.Build` as gRPC, so a browser

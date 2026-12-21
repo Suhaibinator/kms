@@ -188,6 +188,7 @@ func toProtoIdentity(id domain.Identity) *kmsv1.Identity {
 		Disabled:        id.Disabled,
 		CreatedAtUnixMs: unixMS(id.CreatedAt),
 		HasToken:        id.HasToken,
+		ExternalMtls:    id.ExternalMTLS,
 	}
 	if id.Namespace != nil {
 		out.Namespace = nsRefToProto(*id.Namespace)

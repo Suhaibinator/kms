@@ -87,6 +87,7 @@ beforeEach(() => {
   mocks.replace.mockClear();
   mocks.toast.error.mockReset();
   vi.spyOn(api, "posture").mockResolvedValue(posture());
+  vi.spyOn(api, "externalMTLS").mockResolvedValue({ revision: "", anchors: [] });
 });
 
 afterEach(() => {
@@ -94,6 +95,32 @@ afterEach(() => {
 });
 
 describe("security posture", () => {
+  it("shows disabled anchors and refreshes each external mapping separately from authentication", async () => {
+    const status = vi.mocked(api.externalMTLS).mockResolvedValue({
+      revision: "rev1",
+      anchors: [
+        { name: "staging", error: "Malformed CA bundle", mappings: [] },
+        {
+          name: "cluster-prod",
+          mappings: [{ uri: "spiffe://example.org/ns/billing/sa/api", identity: "worker" }],
+        },
+      ],
+    });
+    render(<PosturePage />);
+    expect(await screen.findByText("Disabled")).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("Malformed CA bundle");
+    expect(screen.getByRole("link", { name: "worker" })).toHaveAttribute(
+      "href",
+      "/identities?name=worker",
+    );
+    expect(screen.getByText(/No successful connection recorded/)).toBeVisible();
+    status.mockResolvedValue({ revision: "rev2", anchors: [] });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByText("rev2");
+    expect(screen.queryByText("staging")).toBeNull();
+    expect(screen.queryByRole("link", { name: "worker" })).toBeNull();
+  });
+
   it("renders the status cards and the three expiry tables", async () => {
     render(<PosturePage />);
 
@@ -101,7 +128,7 @@ describe("security posture", () => {
     expect(screen.getByText("2 generations")).toBeVisible();
     expect(screen.getByText("current")).toBeVisible();
     expect(screen.getByText("client cert required")).toBeVisible();
-    expect(screen.getByText("mTLS on")).toBeVisible();
+    expect(screen.getByText("Client CA file enabled")).toBeVisible();
     expect(screen.getByText("TLS on")).toBeVisible();
     // Go durations are rendered as the days they are: "2160h0m0s" is 90 days.
     expect(screen.getByText("90d")).toBeVisible();
