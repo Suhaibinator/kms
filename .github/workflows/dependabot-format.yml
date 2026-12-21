@@ -1,0 +1,165 @@
+name: Dependabot formatting
+
+# Biome ships formatter changes in patch releases, so a Dependabot bump of
+# @biomejs/biome can fail `npm run format:check` on files the PR never touched.
+# This workflow applies the bumped Biome's config migration and formatting and
+# pushes the result back to the Dependabot branch, where CI then runs again.
+#
+# Two jobs keep the bumped packages away from the push credential:
+#   format  runs the new dependencies with a read-only token and no secrets,
+#           and hands its changes over as a patch artifact;
+#   push    runs no npm code: it checks that the patch only edits existing
+#           files under the two Biome projects, applies it, and pushes it
+#           with a GitHub App token.
+#
+# The push must use a GitHub App token: a push made with GITHUB_TOKEN does not
+# start a new CI run, so the PR would keep its failed check. Store the App's
+# credentials as Dependabot secrets (Settings -> Secrets and variables ->
+# Dependabot), since Dependabot-triggered runs cannot read Actions secrets:
+#   DEPENDABOT_FORMAT_APP_CLIENT_ID    the App's client ID
+#   DEPENDABOT_FORMAT_APP_PRIVATE_KEY  a private key for the App
+# The App needs only "Contents: read and write" on this repository.
+on:
+  pull_request:
+    paths:
+      - frontend/package-lock.json
+      - sdk/typescript/package-lock.json
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependabot-format-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  format:
+    name: Apply Biome formatting
+    # Only Dependabot's own pushes to its own PRs. The App's push back to the
+    # branch is not by dependabot[bot], so it does not trigger another run.
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+      versions: ${{ steps.format.outputs.versions }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+      - name: Migrate Biome config and format
+        id: format
+        run: |
+          set -euo pipefail
+          versions=""
+          for dir in frontend sdk/typescript; do
+            # --ignore-scripts: the bumped packages' install scripts never run.
+            # Biome's binary comes from an optional dependency, not a script.
+            npm ci --ignore-scripts --no-audit --no-fund --prefix "$dir"
+            version="$(cd "$dir" && npx --no-install biome --version | sed "s/^Version: //")"
+            echo "$dir: $version"
+            versions="${versions}${dir}: ${version}; "
+            (cd "$dir" && npx --no-install biome migrate --write)
+            (cd "$dir" && npx --no-install biome format --write .)
+          done
+          echo "versions=${versions%; }" >> "$GITHUB_OUTPUT"
+      - name: Collect changes
+        id: diff
+        run: |
+          set -euo pipefail
+          git diff --binary > "$RUNNER_TEMP/format.patch"
+          if [ -s "$RUNNER_TEMP/format.patch" ]; then
+            git diff --stat
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Formatting already matches the bumped Biome."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.diff.outputs.changed == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: format-patch
+          path: ${{ runner.temp }}/format.patch
+          retention-days: 1
+
+  push:
+    name: Push formatting to the Dependabot branch
+    needs: format
+    if: needs.format.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the App secrets are set
+        env:
+          CLIENT_ID: ${{ secrets.DEPENDABOT_FORMAT_APP_CLIENT_ID }}
+          PRIVATE_KEY: ${{ secrets.DEPENDABOT_FORMAT_APP_PRIVATE_KEY }}
+        run: |
+          if [ -z "$CLIENT_ID" ] || [ -z "$PRIVATE_KEY" ]; then
+            echo "::error::Set the Dependabot secrets DEPENDABOT_FORMAT_APP_CLIENT_ID and DEPENDABOT_FORMAT_APP_PRIVATE_KEY (see the header of .github/workflows/dependabot-format.yml)."
+            exit 1
+          fi
+      - name: Mint a GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ secrets.DEPENDABOT_FORMAT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.DEPENDABOT_FORMAT_APP_PRIVATE_KEY }}
+          permission-contents: write
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          token: ${{ steps.app-token.outputs.token }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: format-patch
+          path: ${{ runner.temp }}/format-patch
+      - name: Check and apply the patch
+        run: |
+          set -euo pipefail
+          patch="$RUNNER_TEMP/format-patch/format.patch"
+          git apply --check "$patch"
+          # A formatter only edits files in place: refuse creations, deletions,
+          # renames and mode changes (symlinks included).
+          summary="$(git apply --summary "$patch")"
+          if [ -n "$summary" ]; then
+            echo "::error::Patch does more than edit files:"
+            echo "$summary"
+            exit 1
+          fi
+          while IFS=$'\t' read -r _added _deleted path; do
+            case "$path" in
+              frontend/package.json | frontend/package-lock.json | \
+              sdk/typescript/package.json | sdk/typescript/package-lock.json)
+                echo "::error::Patch edits a dependency manifest: $path"
+                exit 1 ;;
+              frontend/* | sdk/typescript/*) ;;
+              *)
+                echo "::error::Patch edits a file outside the Biome projects: $path"
+                exit 1 ;;
+            esac
+          done < <(git apply --numstat "$patch")
+          git apply "$patch"
+          git status --short
+      - name: Commit and push
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          VERSIONS: ${{ needs.format.outputs.versions }}
+        run: |
+          set -euo pipefail
+          user_id="$(gh api "/users/${APP_SLUG}[bot]" --jq .id)"
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${user_id}+${APP_SLUG}[bot]@users.noreply.github.com"
+          git commit -a -m "style: apply formatting from the bumped Biome" -m "Biome versions: ${VERSIONS}"
+          # Pushes onto the commit this run checked out; if Dependabot has
+          # rebased the branch since, the push is rejected and the run that
+          # rebase started does the work instead.
+          git push origin "HEAD:refs/heads/${HEAD_REF}"
