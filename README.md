@@ -469,6 +469,8 @@ should actually use instead of calling `GetSecret` directly.
 
 For certificates issued by cert-manager, use the
 [external mTLS setup and renewal guide](docs/external-mtls.md).
+The Go, Python and TypeScript SDKs can automatically pick up renewed
+certificates and resume watches on a verified replacement connection.
 The built-in CA workflow below uses four distinct certificate roles.
 
 | Certificate role | Created and stored by | Used for |
@@ -599,10 +601,14 @@ in [`docs/operations.md`](docs/operations.md#configuration).
 A running server re-reads the file on `SIGHUP` (`systemctl reload
 parameter-store`) with the same precedence. It updates the log level, TLS
 files and external trust rules. Established connections retain their identity.
-An invalid external profile disables that profile. Live revocations take
+An invalid external profile on `SIGHUP` disables that profile. Live revocations take
 effect on the next request or stream check. Changes to listen addresses, the
 database path, the TLS switches, `admin_require_client_cert` and `audit.enabled`
 still require a restart. See [Hot reload (SIGHUP)](docs/operations.md#hot-reload-sighup).
+
+Set `security.external_mtls_watch: true` to follow edits to trust profiles
+and their CA bundles without a signal. If validation fails, the current
+rules remain active and `admin external-mtls status` reports the error.
 
 ```yaml
 server:
@@ -625,6 +631,7 @@ security:
   server_key_file: "/etc/parameter-store/tls/server.key"
   client_ca_file: ""
   external_mtls_file: ""  # Optional workload CA profiles and identity mappings.
+  external_mtls_watch: false
   trust_proxy_headers: false
   # Admins present a built-in-CA client certificate as well as their token.
   # Default true; relaxed with a warning while tls_enabled is false.

@@ -103,6 +103,16 @@ Leave `mtls_enabled` and `client_ca_file` unchanged. Neither is required.
 Limit write access to deployment administrators for both the trust file and
 its CA bundles.
 
+For projected volumes, add these settings to the server configuration.
+Mount whole directories so the process can follow the projected symlink
+when Kubernetes replaces it. Keep the original mount paths in the config.
+
+```yaml
+security:
+  external_mtls_file: /etc/parameter-store/trust/workloads.yaml
+  external_mtls_watch: true
+```
+
 Place the workload CA's public PEM root in `workload-roots.pem` beside
 `workloads.yaml`. The latter contains one YAML document. Omit unused fields
 and avoid nulls, aliases and merge keys. The YAML file and the combined
@@ -136,14 +146,23 @@ Only the server can check for conflicts with its built-in CA and count that
 CA toward the 60 KiB limit on encoded CA names. A conflict disables the
 affected profile. Exceeding the combined limit disables external trust.
 
-For a systemd deployment, run this on the host.
+Start KMS or send `SIGHUP` to activate the settings. With watching enabled,
+KMS checks the directory of the trust file and each referenced CA bundle.
+After 250 ms of quiet it validates the entire set and activates it together.
+A 60-second check covers missed events. Only the trust document and its
+bundles reload automatically. A rejected change leaves **all previous rules
+in effect**, including any grants you intended to remove.
+
+Watching defaults to off. For manual updates on systemd, run this on the host.
 
 ```sh
 parameter-store config validate --config /etc/parameter-store/config.yaml &&
   systemctl reload parameter-store
 ```
 
-For other deployments, send `SIGHUP` to the KMS process after validation.
+For other manual deployments, send `SIGHUP` to KMS after validation.
+At startup and on `SIGHUP`, KMS disables invalid profiles. A malformed
+document disables all external trust, even with watching enabled.
 Use `parameter-store config show` with the same config and environment to
 check which source supplies each path. In the admin shell, run
 `parameter-store admin external-mtls status` after each reload. Verify the
@@ -182,29 +201,35 @@ serial. Check the audit trail for the full fingerprint.
 
 ## Renew the workload certificate
 
-CSI refreshes the mounted files. The SDK file helpers read them once.
-When the pair changes, rebuild credentials and open a fresh channel before
-the old leaf expires. A reconnect with cached credentials can keep presenting
-the old leaf. Alternatively, roll the workload before expiry.
+CSI issues the replacement certificate and updates the mounted files.
+Enable automatic reload once when constructing the SDK client. Use
+the mounted paths for `cert`, `key` and `ca` (the KMS **server** CA).
+Omit tokens. Keep using the same client and close it on shutdown.
 
-1. Read both files again. If they are temporarily mismatched, retry with
-   backoff and alert before expiry. Keep the current client only while valid.
-2. Create a replacement client and make a real RPC before switching traffic.
-   Check the expected identity or a known non-sensitive read. Restore watches
-   and reconcile state. For release consumers, respect session ownership when
-   switching instances.
-3. Drain and close the old client. Confirm a **new serial** in admin status
-   or audit, then verify another read and stream update.
+| SDK | Options for a 30-second check interval |
+|---|---|
+| [Go](sdk-go.md) | Set `Config.ReloadingMTLS` to `&kmsclient.ReloadingMTLSConfig{CertFile: cert, KeyFile: key, CAFile: ca, ExpectedIdentity: "billing-api"}`. The default interval is 30 seconds. |
+| [Python](sdk-python.md) | Pass `tls=mtls_from_files(cert, key, ca, reload_interval=30, expected_identity="billing-api")` to `Client` or `AsyncClient`. |
+| [TypeScript](sdk-typescript-api.md) | Pass `credentials: mtlsFromFiles(cert, key, ca, { reloadIntervalMs: 30000, expectedIdentity: "billing-api" })` to `createClient`. |
 
-| SDK | Replace the client | Verify and retire |
-|---|---|---|
-| [Go](sdk-go.md) | Call `kmsclient.MTLSConfig(cert, key, ca)` again and pass its result to `kmsclient.NewClient`. | Read a known parameter through the replacement. Call `old.Close()`. |
-| [Python](sdk-python.md) | Create a new `Client` or `AsyncClient` with `tls=mtls_from_files(cert, key, ca)`. | Call `who_am_i()` and close the old client with `close()`. Await both for async clients. |
-| [TypeScript](sdk-typescript-api.md) | Call `createClient({ endpoint, credentials: mtlsFromFiles(cert, key, ca) })` again. | Await `whoAmI()`, then `old.close()`. |
+The SDK checks `WhoAmI` on the initial connection and on each replacement.
+Specifying the expected identity guards the first connection. Renewals must
+authenticate as the same mTLS client in the same namespace. The SDK moves
+new calls and resumes watches and release streams on the verified channel.
+In-flight unary calls finish on their original channel without replay.
 
-The [Go renewal example](../examples/external-mtls/) demonstrates verifying
-a new connection before retiring the old one. From the repository root with
-the workload's files mounted, run it across a renewal.
+Choose an interval that allows several attempts between issuance and expiry.
+A mismatched pair or failed probe leaves the previous channel in use while
+the SDK retries. KMS still enforces expiry, withdrawal and revocation. Alert
+on failed renewals and monitor the mounted certificate's expiry. Static file
+helpers still read once, so applications using those must replace their
+clients before expiry. Go and TypeScript warn when the active leaf is
+within 15 minutes of expiry. Python logs a failed reload and relies on
+KMS for expiry enforcement.
+
+Run the [Go example](../examples/external-mtls/) across a renewal and change a
+test parameter before and after. Check that the same watch logs both revisions
+and that admin status or `auth.success` shows a **new serial** for the client.
 
 ```sh
 go run ./examples/external-mtls --endpoint kms.internal:8443 --identity billing-api \
@@ -212,11 +237,12 @@ go run ./examples/external-mtls --endpoint kms.internal:8443 --identity billing-
   --key /var/run/secrets/spiffe.io/tls.key
 ```
 
-**Rotating a root CA** also requires a server reload. Publish old and new
-roots together in the same profile, validate and reload. Renew every workload
-and confirm the new root fingerprint in audit. Only then remove the old root,
-validate and reload again. Confirm a client still using the retired root can
-no longer authenticate. See [trust-manager's rollover guidance](https://cert-manager.io/docs/trust/trust-manager/#cert-manager-integration-intentionally-copying-ca-certificates).
+**Rotating a workload root CA** requires overlap. Publish old and new
+roots together in the same profile and verify the loaded revision. Renew
+every workload and confirm the new root fingerprint in audit. Only then
+remove the old root and verify the revision again. Confirm a client still
+using the retired root can no longer authenticate. See
+[trust-manager's rollover guidance](https://cert-manager.io/docs/trust/trust-manager/#cert-manager-integration-intentionally-copying-ca-certificates).
 
 ## Change or revoke access
 
@@ -266,7 +292,8 @@ parameter-store audit list --event auth.failure --since 1h --output json
 ```
 
 Registration and opt-in changes are audited as `identity.write`. Reloads
-record a system actor and the trust revision. Keep deployment records to
+record a system actor, trigger, previous and candidate revisions and any
+validation error. Keep deployment records to
 identify the person changing files. The first successful authentication on
 each connection, including a resumed TLS session, requires a durable
 `auth.success` record even with general auditing off. An audit outage
@@ -282,16 +309,20 @@ listeners share these budgets. Monitor
 suppressed rows and review [audit retention](operations.md#audit-retention-and-archive).
 
 The last successful authentication shown in status resets on restart.
-Check for the expected revision and any `error` fields in status even when
-the command itself succeeds. If KMS cannot audit a trust update it disables
-external trust. Restore audit storage, then validate and reload again.
+Check the expected revision and any `error` fields even when status succeeds.
+`last_reload_error` describes a rejected automatic update. The displayed
+revision and mappings are still active. Check the server log and
+`kms_reloads_total{result="rejected"}`. Fix the files and verify the warning
+clears. If an audit write fails, KMS retries watched updates with the old
+rules in force. At startup or on explicit reload an audit failure disables
+external trust. Restore audit storage and verify the loaded revision.
 
 | Symptom | What to check |
 |---|---|
 | TLS refusal | Check server name, server CA, workload chain and validity. A TLS verification failure has unverified claims and unknown identity and anchor. Some clients send no certificate if they cannot find a matching chain. |
 | `Unauthenticated` | Compare the exact URI, anchor, lifetime, opt-in, deny rules and client status. Clear token settings. Inspect `auth.failure` for the reason. |
 | `PermissionDenied` | Check namespace methods, policy and home namespace. An `auth.success` confirms identity only. |
-| Profile error | Fix the indicated field or PEM file. An invalid name appears as `anchors[i]`. Duplicate names disable every profile with that name. Other independent profiles stay active. An unreadable or structurally invalid document disables all external access. Validate, reload and check status again. |
+| Profile error | Fix the indicated field or PEM file. An invalid name appears as `anchors[i]`. At startup or on explicit reload, duplicate names disable every profile with that name. Other independent profiles stay active. Validate, reload and check status again. |
 
 ## Rollback
 
