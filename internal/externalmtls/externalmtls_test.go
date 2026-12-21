@@ -346,6 +346,66 @@ func TestInvalidAnchors(t *testing.T) {
 	}
 }
 
+func TestAnchorNameIsolation(t *testing.T) {
+	dir := t.TempDir()
+	prod, other := newCA(t, "prod", "Ed25519", nil), newCA(t, "other", "Ed25519", nil)
+	write(t, dir, "prod.pem", certPEM(prod.cert))
+	write(t, dir, "other.pem", certPEM(other.cert))
+	prodLeaf := sign(t, prod, leafTemplate(), newKey(t, "Ed25519"))
+	otherLeaf := sign(t, other, leafTemplate(), newKey(t, "Ed25519"))
+	healthy := strings.ReplaceAll(anchor, "prod", "other")
+	initial := load(t, dir, trustFile+healthy)
+	prodProof, otherProof := verify(t, initial, prodLeaf), verify(t, initial, otherLeaf)
+
+	for _, tc := range []struct {
+		name, bad string
+	}{
+		{"missing", "  - roots_file: prod.pem\n"},
+		{"misspelled", strings.Replace(anchor, "name:", "nme:", 1)},
+		{"alias", "  - roots_file: &other prod.pem\n    name: *other\n"},
+		{"scalar", "  - malformed\n"},
+		{"invalid", strings.Replace(anchor, "name: prod", "name: '@secret-content'", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := Load(write(t, dir, "trust.yaml", "anchors:\n"+tc.bad+healthy), nil)
+			st := s.Status()
+			if s.Err() == nil || strings.Contains(st.Error, "secret-content") || len(st.Anchors) != 2 ||
+				st.Anchors[0].Name != "anchors[0]" || st.Anchors[0].Error == "" || len(st.Anchors[0].Mappings) != 0 ||
+				st.Anchors[1].Error != "" || len(s.roots) != 1 {
+				t.Fatalf("bad anchor name was not isolated: %+v", st)
+			}
+			if s.Check(prodProof, now) != "anchor_disabled" || s.Check(otherProof, now) != "" ||
+				verify(t, s, otherLeaf).Anchor != "other" {
+				t.Fatal("incorrect trust after malformed anchor reload")
+			}
+		})
+	}
+
+	// Use distinct keys to exercise name collisions independently from CA
+	// ownership checks. Neither valid entry can win, even around a bad entry.
+	third := newCA(t, "third", "Ed25519", nil)
+	write(t, dir, "third.pem", certPEM(third.cert))
+	collision := strings.Replace(anchor, "prod.pem", "third.pem", 1)
+	s := Load(write(t, dir, "trust.yaml", trustFile+healthy+"  - name: prod\n"+collision), nil)
+	st := s.Status()
+	if s.Err() == nil || len(st.Anchors) != 4 || len(s.roots) != 1 || s.Check(prodProof, now) != "anchor_disabled" ||
+		s.Check(otherProof, now) != "" || verify(t, s, otherLeaf).Anchor != "other" {
+		t.Fatalf("duplicate names were not isolated: %+v", st)
+	}
+	for _, i := range []int{0, 2, 3} {
+		a := st.Anchors[i]
+		if a.Name != fmt.Sprintf("anchors[%d]", i) || !strings.Contains(a.Error, "duplicate anchor name") || len(a.Mappings) != 0 {
+			t.Fatalf("incorrect duplicate status: %+v", a)
+		}
+	}
+	for _, ca := range []issuer{prod, third} {
+		leaf := sign(t, ca, leafTemplate(), newKey(t, "Ed25519"))
+		if _, external, reason := s.Verify([][]*x509.Certificate{{leaf, ca.cert}}, now); !external || reason != "anchor_disabled" {
+			t.Fatalf("duplicate owner classification: external=%t reason=%q", external, reason)
+		}
+	}
+}
+
 func TestCrossSignedPaths(t *testing.T) {
 	dir := t.TempDir()
 	a, b := newCA(t, "root-a", "Ed25519", nil), newCA(t, "root-b", "Ed25519", nil)

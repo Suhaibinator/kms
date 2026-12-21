@@ -1038,7 +1038,7 @@ type identityJSON struct {
 	HasToken     bool              `json:"has_token"`
 	CertCount    int               `json:"cert_count"`
 	Disabled     bool              `json:"disabled"`
-	ExternalMTLS bool              `json:"external_mtls,omitzero"`
+	ExternalMTLS bool              `json:"external_mtls"`
 }
 
 // certFilesJSON names a one-time credential pair by path. It never carries PEM

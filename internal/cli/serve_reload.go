@@ -14,7 +14,6 @@ import (
 
 	"github.com/Suhaibinator/kms/internal/config"
 	"github.com/Suhaibinator/kms/internal/core"
-	"github.com/Suhaibinator/kms/internal/externalmtls"
 	"github.com/Suhaibinator/kms/internal/server/listenertls"
 )
 
@@ -22,6 +21,7 @@ import (
 const (
 	configReloadedMsg     = "configuration reloaded"
 	configReloadFailedMsg = "configuration reload failed; running configuration unchanged"
+	externalReloadOnlyMsg = "configuration reload failed but external mTLS reloaded from the running path with the previous TLS material"
 )
 
 // Reload results, as reported to the metrics exporter.
@@ -56,18 +56,24 @@ type reloadReporter interface{ ReloadResult(result string) }
 
 // reloadServe re-resolves the configuration with the startup precedence
 // (flag > env > file > default; a flag-set value therefore never changes) and
-// stages the reloadable settings together. Errors in the main configuration
-// or base TLS material leave the running configuration unchanged. An invalid
-// external trust profile is instead published disabled, so that stale grants
-// cannot survive an otherwise successful reload.
+// stages the reloadable settings together. Even if the main configuration
+// or base TLS material is invalid, re-read external trust from the previously
+// accepted path so an unrelated error cannot prevent emergency denials.
 //
 // It returns the configuration now in effect — running with the reloadable
 // keys taken from the new resolution — for the next reload to diff against.
 func (c *CLI) reloadServe(ctx context.Context, r *settingsResolver, logger *zap.Logger, level zap.AtomicLevel,
-	holder *listenertls.Reloadable, svc *core.Service, running config.Config, rep reloadReporter) (config.Config, error) {
+	holder *serveTLS, svc *core.Service, running config.Config, rep reloadReporter) (config.Config, error) {
 	next, err := c.prepareReload(ctx, r, logger, level, holder, svc, running)
 	if err != nil {
-		logger.Error(configReloadFailedMsg, zap.Error(err))
+		if holder != nil && holder.base != nil && running.Security.ExternalMTLSFile != "" {
+			status := holder.reloadExternal(ctx, logger, svc, running.Security.ExternalMTLSFile).Status()
+			logger.Error(externalReloadOnlyMsg, zap.Error(err),
+				zap.String("external_mtls_revision", status.Revision),
+				zap.Bool("external_mtls_degraded", status.Error != ""))
+		} else {
+			logger.Error(configReloadFailedMsg, zap.Error(err))
+		}
 		if rep != nil {
 			rep.ReloadResult(reloadRejected)
 		}
@@ -80,7 +86,7 @@ func (c *CLI) reloadServe(ctx context.Context, r *settingsResolver, logger *zap.
 }
 
 func (c *CLI) prepareReload(ctx context.Context, r *settingsResolver, logger *zap.Logger, level zap.AtomicLevel,
-	holder *listenertls.Reloadable, svc *core.Service, running config.Config) (config.Config, error) {
+	holder *serveTLS, svc *core.Service, running config.Config) (config.Config, error) {
 	cfg, prov, _, err := r.resolve()
 	if err != nil {
 		return running, fmt.Errorf("loading config: %w", err)
@@ -93,14 +99,11 @@ func (c *CLI) prepareReload(ctx context.Context, r *settingsResolver, logger *za
 	// take down the listeners. The running on/off switches are used with the
 	// new paths, since tls_enabled/mtls_enabled themselves are not reloadable.
 	var (
-		derived           *tls.Config
-		external          *externalmtls.Snapshot
-		certChanged       bool
-		clientCAChanged   bool
-		leafSerial        string
-		leafNotAfter      time.Time
-		tlsOn             = holder != nil
-		previousCertPrint string
+		certChanged     bool
+		clientCAChanged bool
+		leafSerial      string
+		leafNotAfter    time.Time
+		tlsOn           = holder != nil && holder.base != nil
 	)
 	if tlsOn {
 		tlsCfg := cfg
@@ -110,27 +113,27 @@ func (c *CLI) prepareReload(ctx context.Context, r *settingsResolver, logger *za
 		if err != nil {
 			return running, fmt.Errorf("building TLS config: %w", err)
 		}
-		derived, err = listenertls.Build(base, svc)
+		derived, err := listenertls.Build(base, svc)
 		if err != nil {
 			return running, fmt.Errorf("building listener TLS config: %w", err)
 		}
-		if cfg.Security.ExternalMTLSFile != "" || running.Security.ExternalMTLSFile != "" {
-			external = prepareExternal(ctx, logger, svc, derived, legacySize, cfg.Security.ExternalMTLSFile)
-		}
+		// The base has passed all checks. Keep it for independent trust
+		// reloads and publish a single listener generation.
 		current := holder.Current()
-		previousCertPrint = leafFingerprint(current)
-		certChanged = previousCertPrint != leafFingerprint(derived)
-		clientCAChanged = !current.ClientCAs.Equal(derived.ClientCAs)
+		holder.base, holder.legacySize = derived, legacySize
+		if cfg.Security.ExternalMTLSFile != "" || running.Security.ExternalMTLSFile != "" {
+			holder.reloadExternal(ctx, logger, svc, cfg.Security.ExternalMTLSFile)
+		} else {
+			holder.SwapExternal(derived, nil, svc)
+		}
+		certChanged = leafFingerprint(current) != leafFingerprint(derived)
+		clientCAChanged = !current.ClientCAs.Equal(holder.Current().ClientCAs)
 		if leaf := leafCertificate(derived); leaf != nil {
 			leafSerial = leaf.SerialNumber.Text(16)
 			leafNotAfter = leaf.NotAfter
 		}
 	}
 
-	// Everything validated: apply.
-	if tlsOn {
-		holder.SwapExternal(derived, external, svc)
-	}
 	level.SetLevel(cfg.LogLevel())
 
 	next := running

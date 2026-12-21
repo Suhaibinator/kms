@@ -58,17 +58,14 @@ func Load(path string, builtin *x509.Certificate) *Snapshot {
 	docHash := sha256.Sum256(data)
 	digest.Write(docHash[:])
 	owners := make(map[string]int)
-	names := make(map[string]bool)
+	names := make(map[string]int)
 	roots := make([][]*x509.Certificate, len(anchors))
 	profiles := make([]*profile, len(anchors))
 	remaining := int64(maxFileSize)
 	for i, node := range anchors {
 		var cfg anchorConfig
 		diag := decodeAnchor(node, &cfg)
-		if !validName.MatchString(cfg.Name) || names[cfg.Name] {
-			return invalidDocument(data, fmt.Sprintf("anchors[%d].name: supply a unique name of up to 128 letters, digits, dots, dashes or underscores starting with a letter or digit", i))
-		}
-		names[cfg.Name] = true
+		names[cfg.Name]++
 		status := AnchorStatus{Name: cfg.Name, Error: diag, Mappings: []MappingStatus{}}
 		s.status.Anchors = append(s.status.Anchors, status)
 		p := &profile{name: cfg.Name}
@@ -116,9 +113,25 @@ func Load(path string, builtin *x509.Certificate) *Snapshot {
 		s.status.Anchors[i].Mappings = append([]MappingStatus{}, cfg.Mappings...)
 	}
 	var diagnostics []string
-	for i, st := range s.status.Anchors {
+	for i := range s.status.Anchors {
+		st := &s.status.Anchors[i]
+		// Decide ownership after seeing every entry. No duplicate may win
+		// by list order. Use an index outside the valid name grammar so the
+		// operator can identify each error without exposing malformed input.
+		switch {
+		case !validName.MatchString(st.Name):
+			if anchors[i].Kind == yaml.MappingNode {
+				st.Error = "name: supply up to 128 letters, digits, dots, dashes or underscores starting with a letter or digit"
+			}
+			st.Name = fmt.Sprintf("anchors[%d]", i)
+		case names[st.Name] > 1:
+			st.Error = fmt.Sprintf("name: duplicate anchor name %q", st.Name)
+			st.Name = fmt.Sprintf("anchors[%d]", i)
+		}
 		if st.Error != "" {
 			profiles[i].disabled = true
+			profiles[i].name = st.Name
+			st.Mappings = []MappingStatus{}
 			diagnostics = append(diagnostics, fmt.Sprintf("anchor %s: %s", st.Name, st.Error))
 			continue
 		}
@@ -175,8 +188,11 @@ func decodeAnchor(node *yaml.Node, cfg *anchorConfig) string {
 		return "expected an anchor mapping"
 	}
 	for i := 0; i < len(node.Content); i += 2 {
-		if node.Content[i].Value == "name" {
-			cfg.Name = node.Content[i+1].Value
+		// A prohibited alias stores the alias label in Value. It must not
+		// count as a second owner of a valid anchor with the same label.
+		val := node.Content[i+1]
+		if node.Content[i].Value == "name" && val.Kind == yaml.ScalarNode && val.Tag != "!!null" {
+			cfg.Name = val.Value
 		}
 	}
 	if !plainYAML(node) {

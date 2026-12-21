@@ -272,9 +272,11 @@ The `SOURCE` column is one of `default`, `file <key>`, `env <VAR>`, or
 
 `config validate` checks the resolved settings and existence of the TLS
 certificate and key files. With `security.external_mtls_file` set it also
-checks the external profiles, rules and CA files. An invalid profile fails
-validation even though `serve` can isolate that profile and keep running.
-Verify identity eligibility against the live server after deployment.
+checks profiles, rules, CA files and the encoded names of the configured CAs.
+This offline check leaves the database closed. Only the live server can
+detect conflicts with its built-in CA and include that CA in the 60 KiB
+name budget. After reloading, run `admin external-mtls status` to confirm
+the active revision and check for errors. Verify the identity from the workload.
 
 ```text
 $ parameter-store config validate --config /etc/parameter-store/config.yaml
@@ -695,7 +697,7 @@ track:
 | `admin identity rotate` | `{name, token}` |
 | `admin identity revoke` | `{name, revoked}` |
 | `admin identity revoke-cert`, `admin-cert revoke` | `{name, serial, revoked}` |
-| `admin identity list` | items of `{name, kind, namespace, has_token, cert_count, disabled, external_mtls}`. The CLI omits `external_mtls` when false. |
+| `admin identity list` | items of `{name, kind, namespace, has_token, cert_count, disabled, external_mtls}`. The three boolean fields are always present. |
 | `admin identity external-mtls` | `{name, external_mtls}` |
 | `admin external-mtls status` | `{revision, error, anchors}`. Each anchor has `{name, error, mappings}`. Each mapping has `{uri, identity, last_success, last_serial}`. Errors and serials are optional. `last_success` is an RFC 3339 time or `null`. |
 | `admin-cert list` | items of `{serial, fingerprint, state, expires_at, issued_at}` — `state` is `valid`, `revoked`, or `expired` |
@@ -1883,18 +1885,18 @@ log line:
 
 ### When a reload fails
 
-The server validates the main file, serving keypair and `client_ca_file`
-before applying a reload. If these checks fail, the log includes the reason
-and this message.
+If the main configuration, serving keypair or `client_ca_file` fails
+validation, the server keeps the previous settings and records a rejected
+reload. With external mTLS configured, it still rereads the previously
+active trust file and its bundles using the last accepted TLS material.
+Changes to that file, including urgent denials, take effect. A new file
+path in the rejected configuration has no effect. The error log includes
+`external_mtls_revision` and `external_mtls_degraded` for this separate reload.
 
-```text
-configuration reload failed; running configuration unchanged
-```
-
-The previous configuration stays in effect. The separate external trust
-file has a stricter failure rule. An invalid profile disables its external
-access. A document that cannot be read or parsed disables all external
-access. Inspect `admin external-mtls status`, repair the file and reload.
+An invalid profile disables its external access. Duplicate names disable
+all entries with that name. A document that cannot be read or parsed
+disables all external access. Inspect `admin external-mtls status`, repair
+the file and reload.
 See [external trust changes](external-mtls.md#change-or-revoke-access).
 
 ### Precedence on reload is the startup precedence
@@ -1972,7 +1974,9 @@ the certificate and the verification state they negotiated:
 - Rotating the server certificate does not disturb in-flight requests or open
   watch streams.
 - Changing the transport-only `client_ca_file` affects new handshakes.
-- External mapping edits take effect on reconnect. To cut off an external
+- External mapping edits take effect on reconnect. Reopen a connection
+  refused under the original rules after adding a missing mapping, lifting
+  a denial or relaxing the lifetime limit. To cut off an external
   client on an open connection, remove its opt-in, withdraw its trusted root
   or [apply a denial](external-mtls.md#change-or-revoke-access). KMS rechecks
   these controls at the next authenticated request or stream check.

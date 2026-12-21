@@ -172,6 +172,27 @@ func TestConfigValidateExternalMTLS(t *testing.T) {
 	}
 }
 
+func TestConfigValidateExternalMTLSCombinedBudget(t *testing.T) {
+	dir := t.TempDir()
+	cert, key, _, _ := writeServerCert(t, dir, 1)
+	legacy := filepath.Join(dir, "legacy.pem")
+	path := filepath.Join(dir, "trust.yaml")
+	// Each CA fits alone. Together their advertised names exceed 60 KiB.
+	writeClientCA(t, legacy, strings.Repeat("a", 31*1024))
+	writeClientCA(t, filepath.Join(dir, "workloads.pem"), strings.Repeat("b", 31*1024))
+	writeConfigFile(t, path, "anchors: [{name: prod, roots_file: workloads.pem}]\n")
+	args := []string{"config", "validate", "--tls-enabled", "--server-cert-file", cert,
+		"--server-key-file", key, "--external-mtls-file", path}
+	c := newTestCLI()
+	if code := c.Run(args); code != 0 || !strings.Contains(c.stdout(), "excludes the built-in CA") {
+		t.Fatalf("offline validation: exit %d, stdout=%s, stderr=%s", code, c.stdout(), c.stderr())
+	}
+	c = newTestCLI()
+	if code := c.Run(append(args, "--mtls-enabled", "--client-ca-file", legacy)); code != exitError || !strings.Contains(c.stderr(), "TLS advertisement budget") {
+		t.Fatalf("combined CA names: exit %d, stderr=%s", code, c.stderr())
+	}
+}
+
 // An invalid configuration exits non-zero with the reason on stderr; stdout
 // stays empty rather than carrying a valid:false document a script could
 // mistake for success.

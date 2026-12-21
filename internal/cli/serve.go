@@ -274,11 +274,7 @@ func (c *CLI) cmdServe(args []string) int {
 	if err != nil {
 		return c.fail("building listener TLS config: %v", err)
 	}
-	tlsHolder := listenertls.NewReloadable(derivedTLS)
-	if derivedTLS != nil && cfg.Security.ExternalMTLSFile != "" {
-		external := prepareExternal(ctx, logger, svc, derivedTLS, legacySize, cfg.Security.ExternalMTLSFile)
-		tlsHolder.SwapExternal(derivedTLS, external, svc)
-	}
+	tlsHolder := newServeTLS(ctx, logger, svc, derivedTLS, legacySize, cfg.Security.ExternalMTLSFile)
 
 	// Register before constructing or starting either listener: a factory may
 	// bind immediately, and a ready listener can receive an operator's reload

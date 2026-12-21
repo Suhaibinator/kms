@@ -6,7 +6,6 @@ import (
 	"text/tabwriter"
 
 	"github.com/Suhaibinator/kms/internal/config"
-	"github.com/Suhaibinator/kms/internal/externalmtls"
 )
 
 // cmdConfig dispatches the `config` group: inspect and validate the server
@@ -106,13 +105,13 @@ func configSettingsJSON(cfg *config.Config, prov config.Provenance) []configSett
 	return settings
 }
 
-// cmdConfigValidate rejects any invalid external profile, even though serve
-// isolates invalid profiles so healthy clients can keep connecting.
+// cmdConfigValidate operates offline without opening the database. Checks
+// involving the built-in CA run on the server.
 func (c *CLI) cmdConfigValidate(args []string) int {
 	fs := c.newFlags("config validate")
 	r := c.serverSettings(fs)
 	c.setUsage(fs, "config validate [flags]",
-		"Check the configuration, TLS file paths and external mTLS profiles.", true)
+		"Check settings, TLS paths and external mTLS profiles offline. Verify built-in CA compatibility on the running server.", true)
 	if !c.parseFlags(fs, args) {
 		return 2
 	}
@@ -127,7 +126,12 @@ func (c *CLI) cmdConfigValidate(args []string) int {
 		return c.failErr("invalid configuration", err)
 	}
 	if file := cfg.Security.ExternalMTLSFile; file != "" {
-		if err := externalmtls.Load(file, nil).Err(); err != nil {
+		base, size, err := cfg.ClientCAPool()
+		if err != nil {
+			return c.failErr("invalid configuration", err)
+		}
+		snapshot, _ := loadExternalTrust(file, nil, base, size)
+		if err := snapshot.Err(); err != nil {
 			return c.failErr("invalid configuration", fmt.Errorf("security.external_mtls_file %q: %w", file, err))
 		}
 	}
@@ -142,6 +146,9 @@ func (c *CLI) cmdConfigValidate(args []string) int {
 		_, _ = fmt.Fprintf(c.Stdout, "configuration OK (%s)\n", path)
 	} else {
 		_, _ = fmt.Fprintln(c.Stdout, "configuration OK (no config file; defaults, environment, and flags only)")
+	}
+	if cfg.Security.ExternalMTLSFile != "" {
+		_, _ = fmt.Fprintln(c.Stdout, "Offline check excludes the built-in CA. After reload, check 'admin external-mtls status' for CA conflicts and the combined TLS name limit.")
 	}
 	return 0
 }

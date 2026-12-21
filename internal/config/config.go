@@ -332,32 +332,47 @@ func (c Config) BuildServerTLSWithSize() (*tls.Config, int, error) {
 		Certificates: []tls.Certificate{cert},
 	}
 	if c.Security.MTLSEnabled {
-		bundle, err := os.ReadFile(c.Security.ClientCAFile)
+		pool, n, err := c.ClientCAPool()
 		if err != nil {
-			return nil, 0, fmt.Errorf("reading client CA file: %w", err)
+			return nil, 0, err
 		}
-		pool := x509.NewCertPool()
-		// Match AppendCertsFromPEM's handling of unrelated PEM blocks.
-		seen := make(map[string]bool)
-		for block, rest := pem.Decode(bundle); block != nil; block, rest = pem.Decode(rest) {
-			if block.Type != "CERTIFICATE" || len(block.Headers) != 0 || seen[string(block.Bytes)] {
-				continue
-			}
-			ca, err := x509.ParseCertificate(block.Bytes)
-			if err != nil {
-				continue
-			}
-			seen[string(block.Bytes)] = true
-			pool.AddCert(ca)
-			size += 2 + len(ca.RawSubject)
-		}
-		if size == 0 {
-			return nil, 0, fmt.Errorf("no certificates found in client CA file %s", c.Security.ClientCAFile)
-		}
+		size = n
 		cfg.ClientCAs = pool
 		cfg.ClientAuth = tls.RequireAndVerifyClientCert
 	}
 	return cfg, size, nil
+}
+
+// ClientCAPool loads the configured client CAs and counts their encoded
+// names. Offline trust validation can use it without opening a serving key.
+func (c Config) ClientCAPool() (*x509.CertPool, int, error) {
+	pool := x509.NewCertPool()
+	if !c.Security.MTLSEnabled {
+		return pool, 0, nil
+	}
+	var size int
+	bundle, err := os.ReadFile(c.Security.ClientCAFile)
+	if err != nil {
+		return nil, 0, fmt.Errorf("reading client CA file: %w", err)
+	}
+	// Match AppendCertsFromPEM's handling of unrelated PEM blocks.
+	seen := make(map[string]bool)
+	for block, rest := pem.Decode(bundle); block != nil; block, rest = pem.Decode(rest) {
+		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 || seen[string(block.Bytes)] {
+			continue
+		}
+		ca, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			continue
+		}
+		seen[string(block.Bytes)] = true
+		pool.AddCert(ca)
+		size += 2 + len(ca.RawSubject)
+	}
+	if size == 0 {
+		return nil, 0, fmt.Errorf("no certificates found in client CA file %s", c.Security.ClientCAFile)
+	}
+	return pool, size, nil
 }
 
 // Redacted returns a single-line, log-safe summary of the configuration. It
