@@ -322,6 +322,56 @@ func TestAdmin_CreateIdentityTokenOnce(t *testing.T) {
 	}
 }
 
+func TestAdminExternalMTLS(t *testing.T) {
+	env := newTestEnv(t, true)
+	admin := env.admin()
+	const name = "billing-api"
+	resp, err := admin.CreateIdentity(adminCtx(), &kmsv1.CreateIdentityRequest{
+		Name: name, Kind: domain.IdentityKindClient, AuthMethods: []string{"external-mtls"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !resp.GetIdentity().GetExternalMtls() || resp.GetToken() != "" || resp.GetCert() != nil {
+		t.Fatal("registration must opt in without issuing credentials")
+	}
+	const diagnostic = "anchor prod: invalid CA bundle"
+	env.svc.SetExternalMTLSReloadError(diagnostic)
+	if _, err := admin.GetExternalMTLSStatus(clientCtx(), &kmsv1.GetExternalMTLSStatusRequest{}); codeOf(err) != codes.PermissionDenied {
+		t.Fatalf("client status: %v", err)
+	}
+	state, err := admin.GetExternalMTLSStatus(adminCtx(), &kmsv1.GetExternalMTLSStatusRequest{})
+	if err != nil || state.GetLastReloadError() != diagnostic || state.GetError() != "" {
+		t.Fatalf("expected a separate automatic reload error, got %v, %v", state, err)
+	}
+
+	request := &kmsv1.SetIdentityExternalMTLSRequest{Name: name}
+	if _, err := admin.SetIdentityExternalMTLS(adminCtx(), request); codeOf(err) != codes.InvalidArgument {
+		t.Fatalf("missing enabled: %v", err)
+	}
+	enabled := false
+	request.Enabled = &enabled
+	if _, err := admin.SetIdentityExternalMTLS(clientCtx(), request); codeOf(err) != codes.PermissionDenied {
+		t.Fatalf("client opt-out: %v", err)
+	}
+	if _, err := admin.SetIdentityExternalMTLS(adminCtx(), request); err != nil {
+		t.Fatal(err)
+	}
+	list, err := admin.ListIdentities(adminCtx(), &kmsv1.ListIdentitiesRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range list.Identities {
+		if id.Name == name {
+			if id.GetExternalMtls() {
+				t.Fatal("opt-out was not visible in ListIdentities")
+			}
+			return
+		}
+	}
+	t.Fatal("missing client after opt-out")
+}
+
 func TestAdmin_CreateIdentityMintsCertBundle(t *testing.T) {
 	env := newTLSTestEnv(t)
 	conn := env.dial(t, nil) // admin over TLS with a bearer token (no client cert)

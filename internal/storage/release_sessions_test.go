@@ -179,7 +179,10 @@ func TestReleaseSessionMigrationPreservesBaseline3(t *testing.T) {
 		return out
 	}
 	before := baselineRows()
-	// Removing only the new tables constructs the exact pre-feature baseline.
+	// Reconstruct the exact pre-feature baseline.
+	if e := st.db.Exec("ALTER TABLE identities DROP COLUMN external_mtls").Error; e != nil {
+		t.Fatal(e)
+	}
 	if e := st.db.Migrator().DropTable(&releaseSessionEventModel{}, &releaseTargetDeliveryModel{}, &releaseSessionModel{}); e != nil {
 		t.Fatal(e)
 	}
@@ -190,7 +193,7 @@ func TestReleaseSessionMigrationPreservesBaseline3(t *testing.T) {
 		t.Fatal(e)
 	}
 	// An injected DDL failure rolls back both schema changes and the stamp.
-	if e := upgradeReleaseSessionsWithVerifier(st.db, func(tx *gorm.DB) error {
+	if e := upgradeBaselineWithVerifier(st.db, func(tx *gorm.DB) error {
 		if e := verifyBaselineDB(tx); e != nil {
 			t.Fatal(e)
 		}

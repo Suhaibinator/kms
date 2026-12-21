@@ -53,9 +53,13 @@ type Config struct {
 	Token string
 
 	// TLS configures transport security. Use TLSFromFiles or MTLSFromFiles to
-	// build one. When TLS is nil, NewClient fails unless Insecure is explicitly
-	// set or DialOptions supplies custom transport credentials.
+	// build a static configuration.
 	TLS *tls.Config
+
+	// ReloadingMTLS opts into automatic file-based certificate renewal.
+	// NewClient authenticates the first channel before returning. Requires a
+	// client certificate and is mutually exclusive with TLS, Insecure and Token.
+	ReloadingMTLS *ReloadingMTLSConfig
 
 	// Insecure explicitly permits a cleartext connection. Use it only for local
 	// development on a trusted network. It is mutually exclusive with TLS.
@@ -95,9 +99,9 @@ type Config struct {
 
 	// DialOptions are appended to the dial options the SDK builds, allowing
 	// advanced transport tuning or injection of a custom dialer. Options here
-	// override earlier ones (e.g. transport credentials). When neither TLS nor
-	// Insecure is set, DialOptions must supply transport credentials; this is how
-	// tests explicitly dial an in-process cleartext server.
+	// override earlier ones (e.g. transport credentials), except that reloading
+	// mTLS always installs its own credentials last. Without TLS, ReloadingMTLS
+	// or Insecure, DialOptions must supply transport credentials.
 	DialOptions []grpc.DialOption
 }
 
@@ -110,7 +114,7 @@ type Client struct {
 	timeout    time.Duration
 	logger     Logger
 
-	cc       *grpc.ClientConn
+	cc       clientConn
 	params   kmsv1.ParameterServiceClient
 	secrets  kmsv1.SecretServiceClient
 	watch    kmsv1.WatchServiceClient
@@ -148,8 +152,8 @@ type Client struct {
 }
 
 // NewClient dials the parameter store and returns a ready Client. Transport
-// security must be selected explicitly with Config.TLS, Config.Insecure, or
-// custom transport credentials in Config.DialOptions.
+// security must be selected explicitly with Config.TLS, Config.ReloadingMTLS,
+// Config.Insecure, or custom transport credentials in Config.DialOptions.
 func NewClient(cfg Config) (*Client, error) {
 	if cfg.Endpoint == "" && len(cfg.DialOptions) == 0 {
 		return nil, errors.New("kmsclient: Config.Endpoint is required")
@@ -175,6 +179,10 @@ func NewClient(cfg Config) (*Client, error) {
 
 	opts := make([]grpc.DialOption, 0, 4+len(cfg.DialOptions))
 	switch {
+	case cfg.ReloadingMTLS != nil:
+		if cfg.TLS != nil || cfg.Insecure || cfg.Token != "" {
+			return nil, errors.New("kmsclient: ReloadingMTLS cannot be combined with TLS, Insecure or Token")
+		}
 	case cfg.TLS != nil && cfg.Insecure:
 		return nil, errors.New("kmsclient: Config.TLS and Config.Insecure are mutually exclusive")
 	case cfg.TLS != nil:
@@ -197,7 +205,13 @@ func NewClient(cfg Config) (*Client, error) {
 	if target == "" {
 		target = "passthrough:///kmsclient"
 	}
-	cc, err := grpc.NewClient(target, opts...)
+	var cc clientConn
+	var err error
+	if cfg.ReloadingMTLS != nil {
+		cc, err = newReloadingConn(cfg, target, opts)
+	} else {
+		cc, err = grpc.NewClient(target, opts...)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("kmsclient: dial %q: %w", target, err)
 	}

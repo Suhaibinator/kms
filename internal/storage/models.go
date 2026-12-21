@@ -171,6 +171,8 @@ type identityModel struct {
 	Disabled     int64           `gorm:"column:disabled;not null;default:0"`
 	CreatedAt    string          `gorm:"column:created_at;not null"`
 	MetadataJSON string          `gorm:"column:metadata_json;not null;default:{}"`
+	// New databases and upgrades share the exact same ADD COLUMN statement.
+	ExternalMTLS int64 `gorm:"column:external_mtls;-:migration"`
 }
 
 func (identityModel) TableName() string { return "identities" }
@@ -444,12 +446,13 @@ func toKeyMetadata(m keyMetadataModel) domain.KeyMetadata {
 // caller (they require additional lookups and are omitted on the hot auth path).
 func toIdentity(m identityModel) domain.Identity {
 	return domain.Identity{
-		ID:        m.ID,
-		Name:      m.Name,
-		Kind:      m.Kind,
-		Disabled:  i2b(m.Disabled),
-		CreatedAt: parseTime(m.CreatedAt),
-		HasToken:  len(m.TokenHash) > 0,
+		ID:           m.ID,
+		Name:         m.Name,
+		Kind:         m.Kind,
+		Disabled:     i2b(m.Disabled),
+		CreatedAt:    parseTime(m.CreatedAt),
+		HasToken:     len(m.TokenHash) > 0,
+		ExternalMTLS: m.ExternalMTLS == 1 && m.Kind == domain.IdentityKindClient,
 	}
 }
 

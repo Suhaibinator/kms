@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import type { ChannelCredentials, ChannelOptions } from "@grpc/grpc-js";
 import { ReadCache } from "./cache.js";
+import { assertCallerActive, awaitCaller } from "./caller.js";
 import {
   ConfigError,
   KmsError,
@@ -58,6 +59,8 @@ import {
   verifyResultFromWire,
 } from "./releases/verify.js";
 import { Secret } from "./secret.js";
+import { ReloadingTransport } from "./reloading-transport.js";
+import type { ReloadingMtlsCredentials } from "./tls.js";
 import {
   GrpcTransport,
   insecureCredentials,
@@ -88,7 +91,7 @@ export interface KmsClientOptions {
   readonly endpoint?: string;
   readonly namespace?: string;
   readonly token?: string;
-  readonly credentials?: ChannelCredentials;
+  readonly credentials?: ChannelCredentials | ReloadingMtlsCredentials;
   /** Explicitly allow cleartext. Intended only for trusted local development. */
   readonly insecure?: boolean;
   /** Injectable protocol transport for deterministic tests and advanced integrations. */
@@ -197,7 +200,7 @@ export interface ClientReleaseLoaderOptions {
 /** Process-lifetime, concurrency-safe Node.js client. */
 export class KmsClient {
   readonly #options: KmsClientOptions;
-  readonly #transport: RpcTransport;
+  readonly #transport: RpcTransport | ReloadingTransport;
   readonly #configuredNamespace: NamespaceRef | undefined;
   readonly #cache: ReadCache;
   readonly #rootController = new AbortController();
@@ -214,7 +217,7 @@ export class KmsClient {
   readonly logger: Logger;
 
   constructor(options: KmsClientOptions) {
-    this.#options = options;
+    this.#options = { ...options };
     this.timeoutMs = positiveFinite(options.timeoutMs ?? DEFAULT_TIMEOUT_MS, "timeoutMs");
     this.fallbackToDefaultsOnError = options.fallbackToDefaultsOnError ?? false;
     this.clientName = options.clientName?.trim() || basename(process.argv[1] ?? "kms-client");
@@ -239,11 +242,25 @@ export class KmsClient {
           "transport security is required; supply TLS/mTLS credentials or explicitly set insecure for local development",
         );
       }
-      this.#transport = new GrpcTransport({
-        endpoint,
-        credentials: options.credentials ?? insecureCredentials(),
-        ...(options.channelOptions ? { channelOptions: options.channelOptions } : {}),
-      });
+      if (options.credentials && "reloadIntervalMs" in options.credentials) {
+        if (options.token)
+          throw new ConfigError("Reloading mTLS requires a tokenless workload client");
+        this.#transport = new ReloadingTransport({
+          endpoint,
+          files: options.credentials,
+          channelOptions: options.channelOptions,
+          timeoutMs: this.timeoutMs,
+          logger: this.logger,
+          signal: this.#rootController.signal,
+          onRenewal: () => this.#subscriptions?.transportRenewed(),
+        });
+      } else {
+        this.#transport = new GrpcTransport({
+          endpoint,
+          credentials: options.credentials ?? insecureCredentials(),
+          ...(options.channelOptions ? { channelOptions: options.channelOptions } : {}),
+        });
+      }
     }
   }
 
@@ -916,7 +933,7 @@ export class KmsClient {
     // Do not create client-owned discovery work for a caller that can no
     // longer observe it. In particular, a rejected WhoAmI promise would have
     // no terminal observer when awaitCaller rejects an already-aborted caller.
-    assertCallerActive(normalized);
+    assertCallerActive(normalized, "namespace discovery");
     if (this.#configuredNamespace) return this.#configuredNamespace;
     if (this.#discoveredNamespace !== undefined) return this.#discoveredNamespace ?? undefined;
     if (!this.#namespacePromise) {
@@ -934,7 +951,7 @@ export class KmsClient {
           throw error;
         });
     }
-    return awaitCaller(this.#namespacePromise, normalized);
+    return awaitCaller(this.#namespacePromise, normalized, "namespace discovery");
   }
 
   /** @internal Require a resolved namespace for a public operation. */
@@ -948,7 +965,7 @@ export class KmsClient {
   }
 
   /** @internal Used by the shared watch manager. */
-  _watchTransport(): RpcTransport {
+  _watchTransport(): RpcTransport | ReloadingTransport {
     return this.#transport;
   }
 
@@ -1140,7 +1157,7 @@ export class KmsClient {
         }
       },
       watchRelease: async (registration, signal): Promise<ReleaseWatchStream> => {
-        const stream = this.#transport.bidi(ConfigurationReleaseServiceService.watchRelease, {
+        const stream = await this.#transport.bidi(ConfigurationReleaseServiceService.watchRelease, {
           metadata: this._metadata(),
           signal: AbortSignal.any([this.#rootController.signal, signal]),
         });
@@ -1460,62 +1477,6 @@ function combineSignals(root: AbortSignal, call?: AbortSignal): AbortSignal {
 
 function isAbortSignal(value: CallOptions | AbortSignal): value is AbortSignal {
   return value instanceof AbortSignal;
-}
-
-function awaitCaller<T>(promise: Promise<T>, options: CallOptions): Promise<T> {
-  try {
-    assertCallerActive(options);
-  } catch (error) {
-    return Promise.reject(error);
-  }
-  const signal = options.signal;
-  const deadlineMs = options.deadline?.getTime();
-  const hasDeadline = deadlineMs !== undefined && Number.isFinite(deadlineMs);
-  if (signal === undefined && !hasDeadline) return promise;
-
-  return new Promise<T>((resolve, reject) => {
-    let settled = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const cleanup = (): void => {
-      if (timer !== undefined) clearTimeout(timer);
-      signal?.removeEventListener("abort", abort);
-    };
-    const succeed = (value: T): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      resolve(value);
-    };
-    const fail = (error: unknown): void => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(error);
-    };
-    const abort = (): void => {
-      fail(signal?.reason ?? new DOMException("Aborted", "AbortError"));
-    };
-
-    signal?.addEventListener("abort", abort, { once: true });
-    if (hasDeadline) {
-      timer = setTimeout(
-        () => fail(new KmsError("deadline_exceeded", "KMS namespace discovery deadline exceeded")),
-        Math.max(0, (deadlineMs as number) - Date.now()),
-      );
-    }
-    void promise.then(succeed, fail);
-    if (signal?.aborted) abort();
-  });
-}
-
-function assertCallerActive(options: CallOptions): void {
-  if (options.signal?.aborted) {
-    throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
-  }
-  const deadlineMs = options.deadline?.getTime();
-  if (deadlineMs !== undefined && Number.isFinite(deadlineMs) && deadlineMs <= Date.now()) {
-    throw new KmsError("deadline_exceeded", "KMS namespace discovery deadline exceeded");
-  }
 }
 
 function throwMapped(error: unknown): never {

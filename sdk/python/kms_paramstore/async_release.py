@@ -22,6 +22,7 @@ import grpc
 from . import errors
 from ._gen import kms_pb2, kms_pb2_grpc
 from ._refs import NamespaceRef, Ref, split_display_path, to_proto_namespace, to_proto_ref
+from ._renewal import channel_epoch
 from .release import (
     PreparedRelease,
     ReleaseCandidateError,
@@ -774,7 +775,21 @@ class AsyncReleaseLoader:
                         self._status, reconnects=self._reconnects
                     )
                 streams_started += 1
-                received = await self._watch_once()
+                # A retired channel cancels the gRPC call, not this supervisor.
+                # gather keeps cancellation of the supervisor itself distinct.
+                epoch = channel_epoch(self._client)
+                if epoch is None:
+                    received = await self._watch_once()
+                else:
+                    result, = await asyncio.gather(self._watch_once(), return_exceptions=True)
+                    if isinstance(result, BaseException) and not isinstance(result, asyncio.CancelledError):
+                        raise result
+                    if epoch != channel_epoch(self._client):
+                        attempt = 0
+                        continue
+                    if isinstance(result, asyncio.CancelledError):
+                        raise result
+                    received = result
                 if received:
                     attempt = 0
                 if self._stop_event.is_set() or self._graceful_watch_stop.is_set():

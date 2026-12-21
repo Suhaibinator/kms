@@ -871,6 +871,10 @@ service AdminService {
   rpc CreateApplicationRelease(CreateApplicationReleaseRequest) returns (CreateApplicationReleaseResponse);
   rpc MigrateApplicationRelease(MigrateApplicationReleaseRequest) returns (MigrateApplicationReleaseResponse);
   rpc Health(HealthRequest) returns (HealthResponse);
+  // External CA settings are operator-managed. Admins can inspect active
+  // mappings and opt client identities in and out of this authentication path.
+  rpc GetExternalMTLSStatus(GetExternalMTLSStatusRequest) returns (GetExternalMTLSStatusResponse);
+  rpc SetIdentityExternalMTLS(SetIdentityExternalMTLSRequest) returns (SetIdentityExternalMTLSResponse);
 }
 
 // Namespace is the (env, app) entity plus its settings and cheap COUNT-joined
@@ -911,6 +915,7 @@ message Identity {
   NamespaceRef namespace = 5;          // unset = unbound (admin/tooling)
   bool has_token = 6;
   repeated IdentityCertInfo certs = 7; // issued-cert summaries
+  bool external_mtls = 8; // eligible for explicit external mappings
 }
 
 message CreateNamespaceRequest {
@@ -1045,8 +1050,9 @@ message CreateIdentityRequest {
   // namespace optionally binds a client identity to a namespace (unset =
   // unbound). Binding enables the implicit home-namespace grant.
   NamespaceRef namespace = 3;
-  // auth_methods selects which credentials to mint: "mtls" (a cert bundle) and
-  // /or "token". Empty defaults server-side.
+  // "mtls" and/or "token" mint local credentials. Empty defaults server-side.
+  // "external-mtls" alone opts a client into external CA mappings without
+  // minting credentials. It is a creation option, not a namespace auth method.
   repeated string auth_methods = 4;
   // cert_ttl_seconds sets the lifetime of the minted cert when "mtls" is
   // requested; 0 uses the server default (90 days).
@@ -1384,3 +1390,34 @@ message MigrateApplicationReleaseResponse {
   ConfigurationRelease release = 12;
   ApplicationMigrationActivation activation = 13;
 }
+
+message GetExternalMTLSStatusRequest {}
+
+message GetExternalMTLSStatusResponse {
+  string revision = 1;
+  string error = 2;
+  repeated ExternalMTLSAnchorStatus anchors = 3;
+  // A rejected automatic reload leaves the active revision, error and anchors
+  // unchanged. Empty when there is no outstanding automatic reload failure.
+  string last_reload_error = 4;
+}
+
+message ExternalMTLSAnchorStatus {
+  string name = 1;
+  string error = 2;
+  repeated ExternalMTLSMappingStatus mappings = 3;
+}
+
+message ExternalMTLSMappingStatus {
+  string uri = 1;
+  string identity = 2;
+  int64 last_success_unix_ms = 3; // 0 if no authentication observed
+  string last_serial = 4;
+}
+
+message SetIdentityExternalMTLSRequest {
+  string name = 1;
+  optional bool enabled = 2; // required, including an explicit false to disable
+}
+
+message SetIdentityExternalMTLSResponse {}

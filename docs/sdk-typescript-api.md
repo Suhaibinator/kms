@@ -95,6 +95,7 @@ method families are:
 | `isKmsError`, `mapGrpcError`, `normalizeError`, `wrapError` | Error narrowing, transport normalization (`normalizeError` aliases `mapGrpcError`), and context wrapping that preserves stable codes. |
 | `Secret`, `newSecret`, `REDACTED`, `SecretOptions` | Redacting, defensive plaintext wrapper; constructor/factory accept bytes or string plus metadata and a declaration-only `bindKey`. |
 | `tlsFromFiles`, `mtlsFromFiles`, `tlsFromBytes` | Node credential factories for server-authenticated TLS or mTLS from validated files/bytes. The CA argument always identifies server trust. |
+| `ReloadingMtlsCredentials` | File locations and polling interval returned by the four-argument `mtlsFromFiles` for use as `KmsClientOptions.credentials`. |
 | `UnaryMethod<Request, Response>`, `BidiMethod<Request, Response>`, `TransportCallOptions`, `DuplexRpc<Request, Response>`, `RpcTransport` | Type-only injectable protocol boundary. Generated service descriptors are intentionally not exported. |
 
 ### Package root: declarative values
@@ -149,6 +150,7 @@ method families are:
 |---|---|
 | `createClient(options)`, `new KmsClient(options)` | Create one process-shareable client. Require `credentials`, explicit development-only `insecure: true`, or an injected `RpcTransport`. |
 | `tlsFromFiles(ca)`, `mtlsFromFiles(cert, key, ca)`, `tlsFromBytes(...)` | Build gRPC channel credentials. The CA trusts the operator-provided server certificate. |
+| `mtlsFromFiles(cert, key, ca, { reloadIntervalMs })` | Enable automatic workload certificate reload for a tokenless client. Each client runs its own polling loop until `close()`. |
 | `client.whoAmI()` | Return bounded identity, namespace, and authentication-method metadata. Namespace discovery is lazy and retryable. |
 | `client.close()` | Idempotently cancel watches, reconciliation, callbacks, and transport work. `Symbol.asyncDispose` delegates to it. |
 | `CallOptions` | Per-call `AbortSignal` and earlier absolute deadline. The default unary deadline is five seconds. |
@@ -164,6 +166,43 @@ poisoning concurrent callers; an already-cancelled caller starts no shared
 discovery. `RpcTransport`, `UnaryMethod`, `BidiMethod`, and `DuplexRpc` are
 exported for deterministic tests and advanced transport integration, but
 generated protobuf symbols remain internal.
+
+### Automatic workload certificate reload
+
+For [external mTLS](external-mtls.md#renew-the-workload-certificate), let the
+issuer renew the mounted certificate and key. To pick up those files without
+restarting a Node.js process, supply a positive integer interval in milliseconds.
+
+```ts
+import { createClient, mtlsFromFiles } from "@suhaibinator/kms";
+
+const client = createClient({
+  endpoint: "kms.internal:8443",
+  credentials: mtlsFromFiles(
+    "/var/run/workload/tls.crt",
+    "/var/run/workload/tls.key",
+    "/etc/kms/server-ca.crt",
+    { reloadIntervalMs: 30_000, expectedIdentity: "orders-api" },
+  ),
+});
+```
+
+The three-argument form reads the files once. With polling enabled, the
+client reads all three files at startup and after each interval, following
+projected volume symlink changes. The first calls wait for an authenticated
+channel subject to their deadlines. Each changed set must have a valid
+certificate and matching key. A fresh connection must pass `WhoAmI` with
+mTLS and the same client name and namespace as the original connection.
+The optional `expectedIdentity` pins the KMS client name on the first
+connection as well.
+
+Missing, partial, or rejected updates produce a warning and are retried.
+The SDK warns within 15 minutes of expiry. When the last verified certificate
+expires, the SDK stops streams and refuses new RPCs until renewal succeeds.
+A successful reload lets in-flight calls finish without replaying
+writes. Parameter watches and release sessions reconnect from their existing
+cursors. Call `await client.close()` at shutdown to stop polling and cancel
+outstanding work.
 
 ### Resources and declarative values
 

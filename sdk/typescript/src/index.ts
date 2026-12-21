@@ -141,6 +141,7 @@ export { newSecret, REDACTED, Secret } from "./secret.js";
 export type { SecretOptions } from "./secret.js";
 
 export { mtlsFromFiles, tlsFromBytes, tlsFromFiles } from "./tls.js";
+export type { ReloadingMtlsCredentials } from "./tls.js";
 
 export type {
   BidiMethod,

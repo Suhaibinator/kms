@@ -65,7 +65,9 @@ function AuthMethodsField({
         />
         <label htmlFor="method-mtls">
           <strong>mTLS</strong>
-          <div className="faint text-sm">Client certificates from the built-in CA.</div>
+          <div className="faint text-sm">
+            Client certificates from KMS or an approved external CA.
+          </div>
         </label>
       </div>
       <div className="checkbox-row">
@@ -319,6 +321,9 @@ export function NamespaceSettingsModal({
                 <span className="mono">{entry.identities.map((i) => i.name).join(", ")}</span>.{" "}
                 {entry.identities.length === 1 ? "It stops" : "They stop"} authenticating on the
                 next RPC.
+                {entry.method === "mtls" && entry.identities.some((i) => i.external_mtls)
+                  ? " This includes clients with external mTLS enabled, even if their mapping is pending."
+                  : null}
               </div>
             ))}
             {removedMethods.length > 0 &&

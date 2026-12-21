@@ -73,6 +73,8 @@ func (s *server) newAPIMux() *http.ServeMux {
 	mux.HandleFunc("POST /api/v1/identities/issue-cert", s.handleIssueCert)
 	mux.HandleFunc("POST /api/v1/identities/revoke-cert", s.handleRevokeCert)
 	mux.HandleFunc("POST /api/v1/identities/revoke", s.handleRevokeIdentity)
+	mux.HandleFunc("POST /api/v1/identities/{name}/external-mtls", s.handleSetIdentityExternalMTLS)
+	mux.HandleFunc("GET /api/v1/external-mtls", s.handleExternalMTLSStatus)
 
 	mux.HandleFunc("GET /api/v1/audit", s.handleListAudit)
 	mux.HandleFunc("GET /api/v1/posture", s.handlePosture)
@@ -295,13 +297,7 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErrorCode(w, http.StatusTooManyRequests, "rate_limited", "too many requests; slow down")
 		return
 	}
-	pr, err := s.svc.ResolvePrincipal(r.Context(), core.CredentialInput{
-		Token:      body.Token,
-		PeerCert:   peerCertFromRequest(r),
-		RemoteAddr: meta.ip,
-		UserAgent:  meta.ua,
-		RequestID:  meta.requestID,
-	})
+	pr, err := s.svc.ResolvePrincipal(r.Context(), credentialsForRequest(r, meta.ip, body.Token))
 	if err != nil {
 		s.writeError(w, r, err)
 		return
@@ -938,6 +934,34 @@ func (s *server) handleCreateIdentity(w http.ResponseWriter, r *http.Request) {
 		resp["cert"] = toCertBundleDTO(res.Cert)
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *server) handleSetIdentityExternalMTLS(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Enabled *bool `json:"enabled"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	if body.Enabled == nil {
+		s.writeError(w, r, domain.Errorf(domain.ErrInvalidArgument, "enabled is required"))
+		return
+	}
+	if err := s.svc.SetIdentityExternalMTLS(r.Context(), principalFrom(r.Context()), r.PathValue("name"), *body.Enabled); err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct{}{})
+}
+
+func (s *server) handleExternalMTLSStatus(w http.ResponseWriter, r *http.Request) {
+	status, err := s.svc.ExternalMTLSStatus(r.Context(), principalFrom(r.Context()))
+	if err != nil {
+		s.writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, status)
 }
 
 func (s *server) handleRotateIdentity(w http.ResponseWriter, r *http.Request) {

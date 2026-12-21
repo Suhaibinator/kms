@@ -46,6 +46,8 @@ from .models import (
 )
 from ._gen import kms_pb2, kms_pb2_grpc
 from .secret import Secret
+from ._renewal import RotatingChannel
+from .tls import ReloadingMTLS
 from .watch import Event, WatchStatus, _SubManager
 
 __all__ = ["Client", "WhoAmI"]
@@ -88,7 +90,7 @@ class Client:
         *,
         token: str = "",
         namespace: Optional[str] = None,
-        tls: Optional[grpc.ChannelCredentials] = None,
+        tls: grpc.ChannelCredentials | ReloadingMTLS | None = None,
         insecure: bool = False,
         cache_ttl: float = 0.0,
         cache_max_entries: int = 4096,
@@ -106,6 +108,8 @@ class Client:
             raise errors.ConfigError("endpoint is required")
         if channel is None and tls is not None and insecure:
             raise errors.ConfigError("tls and insecure=True are mutually exclusive")
+        if token and isinstance(tls, ReloadingMTLS):
+            raise errors.ConfigError("automatic mTLS renewal cannot be combined with a token")
         if channel is None and tls is None and not insecure:
             raise errors.ConfigError(
                 "transport security is required; pass tls=..., or set insecure=True "
@@ -150,7 +154,9 @@ class Client:
                 ("grpc.keepalive_timeout_ms", 10000),
                 ("grpc.keepalive_permit_without_calls", 1),
             ]
-            if tls is not None:
+            if isinstance(tls, ReloadingMTLS):
+                self._channel = RotatingChannel(tls, endpoint, options, self._timeout, self._logf)
+            elif tls is not None:
                 self._channel = grpc.secure_channel(endpoint, tls, options=options)
             else:
                 # Reaching this branch requires the explicit insecure=True

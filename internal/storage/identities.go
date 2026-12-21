@@ -43,6 +43,9 @@ func (s *SQLStore) hydrateIdentity(db *gorm.DB, m identityModel, withCerts bool)
 // CreateIdentity stores a new identity. TokenHash may be nil (cert-only) and
 // Namespace may be nil (unbound). A non-nil Namespace must already exist.
 func (s *SQLStore) CreateIdentity(ctx context.Context, params CreateIdentityParams) (domain.Identity, error) {
+	if err := params.Validate(); err != nil {
+		return domain.Identity{}, err
+	}
 	m := identityModel{
 		Name:         params.Name,
 		Kind:         params.Kind,
@@ -50,6 +53,7 @@ func (s *SQLStore) CreateIdentity(ctx context.Context, params CreateIdentityPara
 		Disabled:     0,
 		CreatedAt:    fmtTime(nowUTC()),
 		MetadataJSON: "{}",
+		ExternalMTLS: b2i(params.ExternalMTLS),
 	}
 	var out domain.Identity
 	err := s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
@@ -86,6 +90,9 @@ func (s *SQLStore) CreateIdentity(ctx context.Context, params CreateIdentityPara
 			return err
 		}
 		out = id
+		if params.Audit != nil && appendAudit(tx, *params.Audit) != nil {
+			return ErrRequiredAuditUnavailable
+		}
 		return nil
 	})
 	if err != nil {
@@ -112,9 +119,18 @@ func (s *SQLStore) GetIdentityByTokenHash(ctx context.Context, tokenHash []byte)
 	return s.hydrateIdentity(db, m, false)
 }
 
+// GetIdentityForAuth returns the named identity without certificate summaries.
+func (s *SQLStore) GetIdentityForAuth(ctx context.Context, name string) (domain.Identity, error) {
+	return s.identityByName(ctx, name, false)
+}
+
 // GetIdentityByName returns the identity with the given name, including its
 // issued certificate summaries (admin-facing view).
 func (s *SQLStore) GetIdentityByName(ctx context.Context, name string) (domain.Identity, error) {
+	return s.identityByName(ctx, name, true)
+}
+
+func (s *SQLStore) identityByName(ctx context.Context, name string, withCerts bool) (domain.Identity, error) {
 	db := s.db.WithContext(ctx)
 	var m identityModel
 	if err := db.Where("name = ?", name).First(&m).Error; err != nil {
@@ -123,7 +139,7 @@ func (s *SQLStore) GetIdentityByName(ctx context.Context, name string) (domain.I
 		}
 		return domain.Identity{}, err
 	}
-	return s.hydrateIdentity(db, m, true)
+	return s.hydrateIdentity(db, m, withCerts)
 }
 
 // ListIdentities returns identities ordered by name, each with its namespace
@@ -207,6 +223,34 @@ func (s *SQLStore) SetIdentityDisabled(ctx context.Context, name string, disable
 		return domain.Errorf(domain.ErrNotFound, "identity %s", name)
 	}
 	return nil
+}
+
+// SetIdentityExternalMTLS changes only a client's external mTLS eligibility.
+// Check the target kind and record the admin action in the write transaction.
+func (s *SQLStore) SetIdentityExternalMTLS(ctx context.Context, name string, enabled bool, audit domain.AuditEvent) error {
+	return s.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		var m identityModel
+		err := tx.Select("id", "kind").Where("name = ?", name).First(&m).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return domain.Errorf(domain.ErrNotFound, "identity %s", name)
+		}
+		if err != nil {
+			return err
+		}
+		if m.Kind != domain.IdentityKindClient {
+			return domain.Errorf(domain.ErrInvalidArgument, "external mTLS requires a client identity")
+		}
+		if err := ValidateIdentityAudit(name, audit); err != nil {
+			return err
+		}
+		if err := tx.Model(&m).Update("external_mtls", b2i(enabled)).Error; err != nil {
+			return err
+		}
+		if err := appendAudit(tx, audit); err != nil {
+			return ErrRequiredAuditUnavailable
+		}
+		return nil
+	})
 }
 
 // UpdateIdentityTokenHash replaces an identity's token hash (nil clears it).

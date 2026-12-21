@@ -933,7 +933,10 @@ func (f *fakeStore) PromoteSecretVersion(_ context.Context, ref domain.Ref, vers
 
 // --- identities ---
 
-func (f *fakeStore) CreateIdentity(_ context.Context, params storage.CreateIdentityParams) (domain.Identity, error) {
+func (f *fakeStore) CreateIdentity(ctx context.Context, params storage.CreateIdentityParams) (domain.Identity, error) {
+	if err := params.Validate(); err != nil {
+		return domain.Identity{}, err
+	}
 	if _, ok := f.identitiesByName[params.Name]; ok {
 		return domain.Identity{}, domain.Errorf(domain.ErrAlreadyExists, "identity %s", params.Name)
 	}
@@ -942,20 +945,24 @@ func (f *fakeStore) CreateIdentity(_ context.Context, params storage.CreateIdent
 			return domain.Identity{}, domain.Errorf(domain.ErrNotFound, "namespace %s", *params.Namespace)
 		}
 	}
+	if params.Cert != nil {
+		if _, exists := f.certsBySerial[params.Cert.Serial]; exists {
+			return domain.Identity{}, domain.Errorf(domain.ErrAlreadyExists, "certificate %s", params.Cert.Serial)
+		}
+	}
+	if params.Audit != nil && f.AppendAudit(ctx, *params.Audit) != nil {
+		return domain.Identity{}, storage.ErrRequiredAuditUnavailable
+	}
 	id := domain.Identity{
 		ID: int64(len(f.identitiesByName) + 1), Name: params.Name, Kind: params.Kind,
 		CreatedAt: time.Now(), Namespace: params.Namespace, HasToken: len(params.TokenHash) > 0,
+		ExternalMTLS: params.ExternalMTLS,
 	}
 	f.identitiesByName[params.Name] = id
 	if len(params.TokenHash) > 0 {
 		f.identitiesByHash[string(params.TokenHash)] = id
 	}
 	if params.Cert != nil {
-		if _, exists := f.certsBySerial[params.Cert.Serial]; exists {
-			delete(f.identitiesByName, params.Name)
-			delete(f.identitiesByHash, string(params.TokenHash))
-			return domain.Identity{}, domain.Errorf(domain.ErrAlreadyExists, "certificate %s", params.Cert.Serial)
-		}
 		f.certsBySerial[params.Cert.Serial] = certEntry{cert: *params.Cert, identity: params.Name}
 	}
 	return id, nil
@@ -969,10 +976,18 @@ func (f *fakeStore) GetIdentityByTokenHash(_ context.Context, tokenHash []byte) 
 	return id, nil
 }
 
-func (f *fakeStore) GetIdentityByName(_ context.Context, name string) (domain.Identity, error) {
+func (f *fakeStore) GetIdentityForAuth(_ context.Context, name string) (domain.Identity, error) {
 	id, ok := f.identitiesByName[name]
 	if !ok {
 		return domain.Identity{}, domain.Errorf(domain.ErrNotFound, "identity %s", name)
+	}
+	return id, nil
+}
+
+func (f *fakeStore) GetIdentityByName(ctx context.Context, name string) (domain.Identity, error) {
+	id, err := f.GetIdentityForAuth(ctx, name)
+	if err != nil {
+		return domain.Identity{}, err
 	}
 	id.Certs = f.certsForIdentity(name)
 	return id, nil
@@ -1011,6 +1026,30 @@ func (f *fakeStore) SetIdentityDisabled(_ context.Context, name string, disabled
 		if existing.Name == name {
 			existing.Disabled = disabled
 			f.identitiesByHash[h] = existing
+		}
+	}
+	return nil
+}
+
+func (f *fakeStore) SetIdentityExternalMTLS(ctx context.Context, name string, enabled bool, audit domain.AuditEvent) error {
+	id, ok := f.identitiesByName[name]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	if id.Kind != domain.IdentityKindClient {
+		return domain.ErrInvalidArgument
+	}
+	if err := storage.ValidateIdentityAudit(name, audit); err != nil {
+		return err
+	}
+	if err := f.AppendAudit(ctx, audit); err != nil {
+		return storage.ErrRequiredAuditUnavailable
+	}
+	id.ExternalMTLS = enabled
+	f.identitiesByName[name] = id
+	for h, existing := range f.identitiesByHash {
+		if existing.Name == name {
+			f.identitiesByHash[h] = id
 		}
 	}
 	return nil

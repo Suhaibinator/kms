@@ -105,7 +105,15 @@ client = Client(
 )
 ```
 
-`token` is still accepted (and sent alongside a cert when both are present); it is
+If an issuer renews mounted workload certificates, pass
+`mtls_from_files("app.crt", "app.key", "server-ca.crt", reload_interval=30.0,
+expected_identity="billing-api")` as `tls=` and omit `token`. The interval is
+in seconds. Both clients verify the initial mTLS identity and switch connections
+only after a replacement authenticates as the same client in the same namespace.
+The optional `expected_identity` pins the KMS client name on first use.
+Watches resume automatically. Close the client to stop polling.
+
+With fixed credentials, `token` is accepted and sent alongside a cert when both are present. It is
 required only for token-method identities, and admitted only where the namespace's
 `allowed_auth_methods` includes `"token"`. Use `tls_from_files(ca_cert)` for
 server-only TLS, `mtls_from_files(cert, key, ca)` for mutual TLS, or

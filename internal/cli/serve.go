@@ -208,7 +208,7 @@ func (c *CLI) cmdServe(args []string) int {
 		go retention.Run(ctx)
 	}
 
-	tlsCfg, err := cfg.BuildServerTLS()
+	tlsCfg, legacySize, err := cfg.BuildServerTLSWithSize()
 	if err != nil {
 		return c.fail("building TLS config: %v", err)
 	}
@@ -274,7 +274,8 @@ func (c *CLI) cmdServe(args []string) int {
 	if err != nil {
 		return c.fail("building listener TLS config: %v", err)
 	}
-	tlsHolder := listenertls.NewReloadable(derivedTLS)
+	tlsHolder := newServeTLS(ctx, logger, svc, derivedTLS, legacySize, cfg.Security)
+	defer tlsHolder.stopWatching()
 
 	// Register before constructing or starting either listener: a factory may
 	// bind immediately, and a ready listener can receive an operator's reload
@@ -338,7 +339,11 @@ func (c *CLI) cmdServe(args []string) int {
 	go func() {
 		var e error
 		if tlsCfg != nil {
-			e = httpSrv.ListenAndServeTLS("", "")
+			var listener net.Listener
+			listener, e = net.Listen("tcp", httpSrv.Addr)
+			if e == nil {
+				e = httpserver.ServeTLS(httpSrv, svc, listener)
+			}
 		} else {
 			e = httpSrv.ListenAndServe()
 		}
@@ -363,6 +368,8 @@ loop:
 			break loop
 		case <-c.reloadSignal:
 			running, _ = c.reloadServe(ctx, r, logger, logLevel, tlsHolder, svc, running, reloadRep)
+		case <-tlsHolder.watcher.Changes():
+			tlsHolder.reloadExternal(ctx, logger, svc, running.Security.ExternalMTLSFile, "watch", reloadRep)
 		case <-c.stopServe:
 			logger.Info("shutdown requested")
 			break loop

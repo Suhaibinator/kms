@@ -13,6 +13,7 @@ package config
 import (
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"fmt"
 	"os"
 	"strings"
@@ -70,6 +71,12 @@ type SecurityConfig struct {
 	ServerCertFile string `yaml:"server_cert_file"`
 	ServerKeyFile  string `yaml:"server_key_file"`
 	ClientCAFile   string `yaml:"client_ca_file"`
+	// ExternalMTLSFile names the optional workload trust and identity mapping
+	// file. Its anchors are independent of the transport-only ClientCAFile.
+	ExternalMTLSFile string `yaml:"external_mtls_file"`
+	// ExternalMTLSWatch automatically applies valid changes to the trust file
+	// and CA bundles. With no trust file configured the watcher is dormant.
+	ExternalMTLSWatch bool `yaml:"external_mtls_watch"`
 	// TrustProxyHeaders enables honoring X-Forwarded-For for the HTTP client
 	// IP (rate-limit key + audit source IP). Enable ONLY behind a trusted
 	// reverse proxy; otherwise clients can spoof it. Default false.
@@ -184,8 +191,9 @@ func (c *Config) ApplyEnv() error {
 	return applyEnv(c, os.LookupEnv, nil)
 }
 
-// Validate checks cross-field constraints and the existence of any referenced
-// TLS material. It returns the first problem found.
+// Validate checks cross-field constraints and the listener's TLS files.
+// External trust is loaded separately so a bad profile can be disabled
+// without blocking the built-in CA or unrelated profiles.
 func (c Config) Validate() error {
 	if c.Server.GRPCAddr == "" {
 		return fmt.Errorf("server.grpc_addr must not be empty")
@@ -207,6 +215,9 @@ func (c Config) Validate() error {
 	}
 	if c.Security.MTLSEnabled && !c.Security.TLSEnabled {
 		return fmt.Errorf("security.mtls_enabled requires security.tls_enabled")
+	}
+	if c.Security.ExternalMTLSFile != "" && !c.Security.TLSEnabled {
+		return fmt.Errorf("security.external_mtls_file requires security.tls_enabled")
 	}
 	if c.Security.TLSEnabled {
 		if c.Security.ServerCertFile == "" || c.Security.ServerKeyFile == "" {
@@ -304,30 +315,67 @@ func dirMustExist(path, label string) error {
 // returns (nil, nil) when TLS is disabled. When mtls_enabled is set it loads
 // the client CA bundle and requires+verifies client certificates.
 func (c Config) BuildServerTLS() (*tls.Config, error) {
+	cfg, _, err := c.BuildServerTLSWithSize()
+	return cfg, err
+}
+
+// BuildServerTLSWithSize also returns the wire size of the CA names advertised
+// in the TLS CertificateRequest. Count them from the exact material loaded.
+func (c Config) BuildServerTLSWithSize() (*tls.Config, int, error) {
+	var size int
 	if !c.Security.TLSEnabled {
-		return nil, nil
+		return nil, 0, nil
 	}
 	cert, err := tls.LoadX509KeyPair(c.Security.ServerCertFile, c.Security.ServerKeyFile)
 	if err != nil {
-		return nil, fmt.Errorf("loading server key pair: %w", err)
+		return nil, 0, fmt.Errorf("loading server key pair: %w", err)
 	}
 	cfg := &tls.Config{
 		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{cert},
 	}
 	if c.Security.MTLSEnabled {
-		pem, err := os.ReadFile(c.Security.ClientCAFile)
+		pool, n, err := c.ClientCAPool()
 		if err != nil {
-			return nil, fmt.Errorf("reading client CA file: %w", err)
+			return nil, 0, err
 		}
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(pem) {
-			return nil, fmt.Errorf("no certificates found in client CA file %s", c.Security.ClientCAFile)
-		}
+		size = n
 		cfg.ClientCAs = pool
 		cfg.ClientAuth = tls.RequireAndVerifyClientCert
 	}
-	return cfg, nil
+	return cfg, size, nil
+}
+
+// ClientCAPool loads the configured client CAs and counts their encoded
+// names. Offline trust validation can use it without opening a serving key.
+func (c Config) ClientCAPool() (*x509.CertPool, int, error) {
+	pool := x509.NewCertPool()
+	if !c.Security.MTLSEnabled {
+		return pool, 0, nil
+	}
+	var size int
+	bundle, err := os.ReadFile(c.Security.ClientCAFile)
+	if err != nil {
+		return nil, 0, fmt.Errorf("reading client CA file: %w", err)
+	}
+	// Match AppendCertsFromPEM's handling of unrelated PEM blocks.
+	seen := make(map[string]bool)
+	for block, rest := pem.Decode(bundle); block != nil; block, rest = pem.Decode(rest) {
+		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 || seen[string(block.Bytes)] {
+			continue
+		}
+		ca, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			continue
+		}
+		seen[string(block.Bytes)] = true
+		pool.AddCert(ca)
+		size += 2 + len(ca.RawSubject)
+	}
+	if size == 0 {
+		return nil, 0, fmt.Errorf("no certificates found in client CA file %s", c.Security.ClientCAFile)
+	}
+	return pool, size, nil
 }
 
 // Redacted returns a single-line, log-safe summary of the configuration. It
@@ -339,12 +387,12 @@ func (c Config) Redacted() string {
 		kek = "set"
 	}
 	return fmt.Sprintf(
-		"grpc_addr=%s http_addr=%s sqlite_path=%s tls=%t mtls=%t admin_require_client_cert=%t kek_file=%s frontend=%t audit=%t "+
+		"grpc_addr=%s http_addr=%s sqlite_path=%s tls=%t mtls=%t external_mtls_configured=%t external_mtls_watch=%t admin_require_client_cert=%t kek_file=%s frontend=%t audit=%t "+
 			"audit_retain_duration=%s audit_archive_dir=%s metrics=%t "+
 			"heartbeat=%s retain_duration=%s retain_rows=%d release_retain_duration=%s release_retain_versions=%d release_subscriber_retain_duration=%s "+
 			"verify_defaults_requests_per_hour=%d verify_defaults_burst=%d verify_defaults_mismatch_budget_per_hour=%d log_level=%s",
 		c.Server.GRPCAddr, c.Server.HTTPAddr, c.Storage.SQLitePath,
-		c.Security.TLSEnabled, c.Security.MTLSEnabled, c.Security.AdminRequireClientCert, kek,
+		c.Security.TLSEnabled, c.Security.MTLSEnabled, c.Security.ExternalMTLSFile != "", c.Security.ExternalMTLSWatch, c.Security.AdminRequireClientCert, kek,
 		c.Frontend.Enabled, c.Audit.Enabled,
 		// The archive directory is a path, not a credential: an operator
 		// debugging retention needs to see where rows are being written.

@@ -64,7 +64,7 @@ func TestReleaseSessionIndexUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	sentinel := errors.New("injected post-DDL verification failure")
-	if err := upgradeReleaseSessionsWithVerifier(st.db, func(tx *gorm.DB) error {
+	if err := upgradeBaselineWithVerifier(st.db, func(tx *gorm.DB) error {
 		if err := verifyBaselineDB(tx); err != nil {
 			t.Fatal(err)
 		}

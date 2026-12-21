@@ -370,6 +370,7 @@ type identityDTO struct {
 	CreatedAtUnixMS int64             `json:"created_at_unix_ms"`
 	Namespace       *namespaceRefDTO  `json:"namespace"`
 	HasToken        bool              `json:"has_token"`
+	ExternalMTLS    bool              `json:"external_mtls"`
 	Certs           []identityCertDTO `json:"certs"`
 }
 
@@ -391,6 +392,7 @@ func toIdentityDTO(id domain.Identity) identityDTO {
 		CreatedAtUnixMS: unixMS(id.CreatedAt),
 		Namespace:       toNamespaceRefDTO(id.Namespace),
 		HasToken:        id.HasToken,
+		ExternalMTLS:    id.ExternalMTLS,
 		Certs:           certs,
 	}
 }

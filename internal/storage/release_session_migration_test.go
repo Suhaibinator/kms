@@ -21,7 +21,7 @@ func TestReleaseBaseline4UpgradeAtomicPreservesSessions(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := upgradeReleaseSessionsWithVerifier(st.db, func(tx *gorm.DB) error {
+	if err := upgradeBaselineWithVerifier(st.db, func(tx *gorm.DB) error {
 		if err := verifyBaselineDB(tx); err != nil {
 			t.Fatal(err)
 		}
@@ -39,7 +39,7 @@ func TestReleaseBaseline4UpgradeAtomicPreservesSessions(t *testing.T) {
 	if err := verifyReleaseBaseline4(st.db); err != nil {
 		t.Fatal(err)
 	}
-	if err := upgradeSecretTokenSchema(st.db); err != nil {
+	if err := upgradeBaseline(st.db); err != nil {
 		t.Fatal(err)
 	}
 	if err := verifyBaselineDB(st.db); err != nil {
@@ -66,7 +66,7 @@ func TestReleaseBaseline4RejectsUnexpectedSchema(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := upgradeSecretTokenSchema(st.db); err == nil {
+	if err := upgradeBaseline(st.db); err == nil {
 		t.Fatal("accepted stamp-only baseline downgrade")
 	}
 	after, err := readBaselineSchema(st.db)
@@ -80,6 +80,9 @@ func TestReleaseBaseline4RejectsUnexpectedSchema(t *testing.T) {
 
 func createReleaseBaseline4(t *testing.T, st *SQLStore) {
 	t.Helper()
+	if err := st.db.Exec("ALTER TABLE identities DROP COLUMN external_mtls").Error; err != nil {
+		t.Fatal(err)
+	}
 	if err := st.db.Migrator().DropTable(&releaseSessionEventModel{}, &releaseSessionModel{}); err != nil {
 		t.Fatal(err)
 	}

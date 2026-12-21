@@ -126,6 +126,22 @@ func TestEnvOverridesFile(t *testing.T) {
 }
 
 func TestValidate(t *testing.T) {
+	t.Run("external trust requires TLS but loads independently", func(t *testing.T) {
+		dir := t.TempDir()
+		cfg := Default()
+		cfg.Security.ExternalMTLSFile = filepath.Join(dir, "missing.yaml")
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "external_mtls_file requires security.tls_enabled") {
+			t.Fatalf("err = %v", err)
+		}
+		cfg.Security.TLSEnabled = true
+		cfg.Security.ServerCertFile, cfg.Security.ServerKeyFile = writeTestCert(t, dir)
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("an unavailable external profile should not block the TLS listener: %v", err)
+		}
+		if got := cfg.Redacted(); !strings.Contains(got, "external_mtls_configured=true") || strings.Contains(got, cfg.Security.ExternalMTLSFile) {
+			t.Fatalf("Redacted should indicate external trust without exposing the file path: %q", got)
+		}
+	})
 	t.Run("mtls requires tls", func(t *testing.T) {
 		cfg := Default()
 		cfg.Security.MTLSEnabled = true

@@ -50,6 +50,8 @@ from .models import (
     _secret_info_from_proto,
 )
 from .secret import Secret
+from ._renewal import AsyncRotatingChannel
+from .tls import ReloadingMTLS
 from .watch import WatchStatus
 
 __all__ = ["AsyncClient"]
@@ -64,7 +66,7 @@ class AsyncClient:
         *,
         token: str = "",
         namespace: Optional[str] = None,
-        tls: Optional[grpc.ChannelCredentials] = None,
+        tls: grpc.ChannelCredentials | ReloadingMTLS | None = None,
         insecure: bool = False,
         cache_ttl: float = 0.0,
         cache_max_entries: int = 4096,
@@ -82,6 +84,8 @@ class AsyncClient:
             raise errors.ConfigError("endpoint is required")
         if channel is None and tls is not None and insecure:
             raise errors.ConfigError("tls and insecure=True are mutually exclusive")
+        if token and isinstance(tls, ReloadingMTLS):
+            raise errors.ConfigError("automatic mTLS renewal cannot be combined with a token")
         if channel is None and tls is None and not insecure:
             raise errors.ConfigError(
                 "transport security is required; pass tls=..., or set insecure=True only for local development"
@@ -119,7 +123,9 @@ class AsyncClient:
                 ("grpc.keepalive_timeout_ms", 10000),
                 ("grpc.keepalive_permit_without_calls", 1),
             ]
-            if tls is not None:
+            if isinstance(tls, ReloadingMTLS):
+                self._channel = AsyncRotatingChannel(tls, endpoint, options, self._timeout, self._logf)
+            elif tls is not None:
                 self._channel = grpc.aio.secure_channel(endpoint, tls, options=options)
             else:
                 self._channel = grpc.aio.insecure_channel(endpoint, options=options)
@@ -132,6 +138,12 @@ class AsyncClient:
         self._release_stub = kms_pb2_grpc.ConfigurationReleaseServiceStub(self._channel)
 
     async def __aenter__(self) -> "AsyncClient":
+        if isinstance(self._channel, AsyncRotatingChannel):
+            try:
+                await self._channel.ready()
+            except BaseException:
+                await self.close()
+                raise
         return self
 
     async def __aexit__(self, *exc) -> None:
@@ -721,11 +733,15 @@ class AsyncClient:
         return self._sub
 
     async def watch(self, callback: AsyncWatchCallback) -> Callable[[], None]:
+        if isinstance(self._channel, AsyncRotatingChannel):
+            await self._channel.ready()
         return self._subs().watch(await self._resolve_namespace_arg(None), callback)
 
     async def watch_namespace(
         self, namespace: "str | NamespaceRef", callback: AsyncWatchCallback
     ) -> Callable[[], None]:
+        if isinstance(self._channel, AsyncRotatingChannel):
+            await self._channel.ready()
         return self._subs().watch(await self._resolve_namespace_arg(namespace), callback)
 
     @property

@@ -36,6 +36,20 @@ describe("console api additions", () => {
     clearToken();
   });
 
+  it("reads external trust and sends an explicit opt-out to the client endpoint", async () => {
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse({ revision: "abc", anchors: [] }))
+      .mockResolvedValueOnce(jsonResponse({}));
+    expect(await api.externalMTLS()).toEqual({ revision: "abc", anchors: [] });
+    await api.setIdentityExternalMTLS("billing-api", false);
+    expect(fetchMock.mock.calls[0][0]).toBe("/api/v1/external-mtls");
+    expect(fetchMock.mock.calls[1][0]).toBe("/api/v1/identities/billing-api/external-mtls");
+    expect(fetchMock.mock.calls[1][1]).toMatchObject({
+      method: "POST",
+      body: JSON.stringify({ enabled: false }),
+    });
+  });
+
   it("discovers release schema versions under the namespace and name list scope", async () => {
     fetchMock.mockResolvedValue(jsonResponse({ schema_versions: [3, 1], next_page_token: "next" }));
     const response = await api.releaseSchemaVersions(ns, "runtime", "cursor");

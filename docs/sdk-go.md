@@ -31,7 +31,10 @@ go get github.com/Suhaibinator/kms/sdk/go/kmsclient
 
 ## Connecting
 
-If the application does not have credentials yet, follow the
+For a [cert-manager workload](external-mtls.md), use
+[automatic certificate renewal](#automatic-certificate-renewal)
+with the mounted client pair and KMS server CA.
+For KMS-issued credentials, follow the
 [production mTLS onboarding runbook](operations.md#connect-a-production-application-with-mtls)
 to create its namespace and identity and deliver its client cert/key plus the
 operator's server CA bundle.
@@ -48,8 +51,8 @@ if err != nil {
 defer client.Close()
 ```
 
-The recommended posture is a **client certificate** minted by the KMS's
-built-in CA (proof of possession; see [`security.md`](security.md)): the
+With either a built-in or external **client certificate** (see
+[`security.md`](security.md)), the
 identity derives from the cert server-side, so `Token` is not needed. Supply a
 `Token` only for token-method identities. `server-ca.crt` must trust the
 operator-provided **server** certificate. It is not the built-in client CA
@@ -64,21 +67,65 @@ created with `--namespace prod/gradethis` discovers that binding through
 | `Endpoint` | `host:port` of the server's gRPC listener. Required unless `DialOptions` supplies a custom dialer (as tests do). |
 | `Namespace` | The client's home namespace in `"env/app"` form (e.g. `"prod/gradethis"`). Relative keys resolve against it. Leave empty to discover it from the identity at first use (see [Namespaces and keys](#namespaces-and-keys)). A malformed value fails `NewClient`. |
 | `Token` | Per-client identity token, sent as `authorization: Bearer <token>` on every RPC. **Optional** when `TLS` carries a client certificate (the cert proves identity); required only for token-method identities. Empty is also allowed against an unauthenticated/dev server. |
-| `TLS` | `*tls.Config`. Build one with `TLSFromFiles`/`TLSConfig` (server-auth only) or `MTLSFromFiles`/`MTLSConfig` (client cert + server auth). The `*FromFiles` variants panic on error and are meant for inline use in a `Config` literal; the non-panicking variants return an error. When `TLS` is `nil`, the client requires either `Insecure: true` or explicit custom transport credentials in `DialOptions`. |
+| `TLS` | `*tls.Config`. Build one with `TLSFromFiles`/`TLSConfig` (server-auth only) or `MTLSFromFiles`/`MTLSConfig` (client cert + server auth). These helpers read files once. The `*FromFiles` variants panic on error. The other variants return an error. |
+| `ReloadingMTLS` | `*ReloadingMTLSConfig`. Opt into automatic credential replacement for mTLS clients. Omit `TLS`, `Insecure` and `Token` in this mode. |
 | `Insecure` | Explicitly opts into a cleartext connection for local development. Defaults to `false` and is mutually exclusive with `TLS`; never enable it across an untrusted network. |
 | `CacheTTL` | Enables an in-memory read cache for `GetParameter` when `> 0`. Secret plaintext is never cached. Parameter entries are invalidated automatically by watch events once a subscription is active, and on writes. |
 | `FallbackToDefaultsOnError` | When `false` (default), a declarative field's `Default` is used only when the store affirmatively reports the value **absent** (`ErrNotFound`); every other fetch error fails `Init`/`Resolve`, so a process cannot silently boot on a dev default because the store was briefly unreachable. Set `true` to restore permissive any-error → `Default`. |
 | `Timeout` | Default per-RPC deadline applied when the caller's `context.Context` has no earlier deadline. Defaults to 5s. Does not apply to the long-lived `Subscribe` stream. |
 | `ClientName` | Identifies this client in the subscription registry (visible on the frontend's Subscribers page). Defaults to `filepath.Base(os.Args[0])`. |
 | `Logger` | Receives operational log lines (keys, env var names, connection state, revisions) — never secret plaintext. Defaults to the standard `log` package. Implement the one-method `Logger` interface (`Printf(format string, args ...any)`) to redirect. |
-| `DialOptions` | Extra `grpc.DialOption`s appended after the SDK's own options, so advanced callers can override transport credentials or inject a custom dialer (e.g. bufconn in tests). If neither `TLS` nor `Insecure` is set, these options must supply transport credentials; gRPC otherwise fails closed. |
+| `DialOptions` | Extra `grpc.DialOption`s for transport customization. Reloading mTLS installs its transport credentials last. With no other security mode selected, these options must supply transport credentials. |
 
-`NewClient` dials immediately (`grpc.NewClient`) and starts a background
-goroutine that drains change-callback dispatch; it does not block on
-connecting. Client-side keepalive pings every 30s with a 10s timeout,
+By default, `NewClient` constructs a lazy gRPC channel and starts a background
+goroutine that drains change callbacks. Client-side keepalive pings every 30s with a 10s timeout,
 `PermitWithoutStream: true`. Call `client.Close()` to release the connection
 and stop all background goroutines (subscription manager, callback
 dispatcher); it is idempotent.
+
+### Automatic certificate renewal
+
+Use one long-lived client for reads, writes, parameter subscriptions and
+release loaders. The issuer renews the certificate and key on disk.
+
+```go
+client, err := kmsclient.NewClient(kmsclient.Config{
+    Endpoint: "kms.internal:8443",
+    ReloadingMTLS: &kmsclient.ReloadingMTLSConfig{
+        CertFile:         "/var/run/secrets/spiffe.io/tls.crt",
+        KeyFile:          "/var/run/secrets/spiffe.io/tls.key",
+        CAFile:           "/etc/kms/server-ca.crt",
+        ExpectedIdentity: "billing-api",
+        PollInterval:     30 * time.Second,
+    },
+})
+if err != nil {
+    return err
+}
+defer client.Close()
+```
+
+In this mode `NewClient` waits for an initial `WhoAmI` call, bounded by
+`Config.Timeout`. Set `ExpectedIdentity` to require a specific KMS client.
+If omitted, the initial authenticated name becomes the expected identity.
+`CAFile` defaults to system roots. `ServerName` defaults to the endpoint host.
+
+The SDK reopens the paths every 30 seconds by default, following Kubernetes
+projected-volume symlink swaps. Choose an interval shorter than the issuer's
+renewal lead time, leaving room for projection and network delays. When
+the bytes change, the SDK checks the pair and probes a new channel. The
+response must confirm the same client name and namespace using mTLS.
+A failed probe, mismatched files or another update during verification keeps
+the last verified channel in use until its certificate expires. The SDK
+retries on the next poll. Check `Config.Logger` for renewal failures, successful
+switches and a warning within 15 minutes of expiry.
+
+After verification, new calls use the replacement immediately. In-flight
+unary calls finish on the old connection without replay. Watches resume
+from their saved revisions, and release loaders keep their session IDs.
+Authentication failures after expiry can still terminate a release loader,
+so investigate warnings before expiry. Cancel active release loaders and
+call `client.Close()` on shutdown.
 
 ## Namespaces and keys
 

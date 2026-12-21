@@ -9,6 +9,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"math/big"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,12 +23,14 @@ import (
 
 	"github.com/Suhaibinator/kms/internal/config"
 	"github.com/Suhaibinator/kms/internal/core"
+	"github.com/Suhaibinator/kms/internal/domain"
 	"github.com/Suhaibinator/kms/internal/server/listenertls"
+	"github.com/Suhaibinator/kms/internal/storage"
 )
 
 // These tests drive reloadServe directly — no listeners, no signals — so each
 // case pins one contract of a reload: which keys are applied, which are only
-// reported, that a rejected file changes nothing at all, and the fields an
+// reported, when external trust reloads independently, and the fields an
 // operator reads out of the two log lines. The end-to-end path through a real
 // socket lives in serve_wiring_test.go.
 
@@ -87,7 +90,7 @@ type reloadOutcome struct {
 
 // reload runs one reload and adopts the configuration it returns, so a test can
 // chain reloads the way the serve loop does.
-func (e *reloadEnv) reload(t *testing.T, holder *listenertls.Reloadable, svc *core.Service) reloadOutcome {
+func (e *reloadEnv) reload(t *testing.T, holder *serveTLS, svc *core.Service) reloadOutcome {
 	t.Helper()
 	logger, logs := observedLogger()
 	rep := &recordingReporter{}
@@ -135,8 +138,8 @@ func assertKeys(t *testing.T, e observer.LoggedEntry, field string, want []strin
 }
 
 // writeClientCA writes a self-signed CA bundle standing in for the operator's
-// security.client_ca_file, and returns its path.
-func writeClientCA(t *testing.T, path, cn string) {
+// security.client_ca_file and returns its signing key for test leaves.
+func writeClientCA(t *testing.T, path, cn string) ed25519.PrivateKey {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -156,13 +159,14 @@ func writeClientCA(t *testing.T, path, cn string) {
 		t.Fatalf("create client CA certificate: %v", err)
 	}
 	writeFileAtomically(t, path, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	return priv
 }
 
-// tlsHolderFor builds the Reloadable serve installs at startup from cfg's TLS
+// tlsHolderFor builds the TLS state serve installs at startup from cfg's TLS
 // material, so a reload has a live holder to swap under.
-func tlsHolderFor(t *testing.T, cfg config.Config, svc *core.Service) *listenertls.Reloadable {
+func tlsHolderFor(t *testing.T, cfg config.Config, svc *core.Service) *serveTLS {
 	t.Helper()
-	base, err := cfg.BuildServerTLS()
+	base, legacySize, err := cfg.BuildServerTLSWithSize()
 	if err != nil {
 		t.Fatalf("build server TLS: %v", err)
 	}
@@ -170,7 +174,9 @@ func tlsHolderFor(t *testing.T, cfg config.Config, svc *core.Service) *listenert
 	if err != nil {
 		t.Fatalf("build listener TLS: %v", err)
 	}
-	return listenertls.NewReloadable(derived)
+	h := newServeTLS(t.Context(), zap.NewNop(), svc, derived, legacySize, cfg.Security)
+	t.Cleanup(h.stopWatching)
+	return h
 }
 
 // reloadTestService is the core.Service a TLS reload needs: the built-in CA to
@@ -415,8 +421,137 @@ func TestReloadServeSwapsClientCA(t *testing.T) {
 	}
 }
 
+func TestReloadServeExternalTrust(t *testing.T) {
+	dir := t.TempDir()
+	cert, key, _, _ := writeServerCert(t, dir, 123)
+	body := tlsConfigBody(cert, key)
+	env := newReloadEnv(t, body)
+	svc := reloadTestService(t, env.c)
+	holder := tlsHolderFor(t, env.running, svc)
+	builtin := holder.Current().ClientCAs.Clone()
+	writeClientCA(t, filepath.Join(dir, "ca.pem"), "prod")
+	trust := filepath.Join(dir, "trust.yaml")
+	const valid = "anchors:\n- name: prod\n  roots_file: ca.pem\n  mappings:\n  - {uri: spiffe://example.org/ns/billing/sa/api, identity: billing-api}\n"
+	reload := func(active, degraded bool) {
+		t.Helper()
+		if out := env.reload(t, holder, svc); out.err != nil {
+			t.Fatal(out.err)
+		}
+		snapshot := svc.ExternalMTLS()
+		if (snapshot.Err() != nil) != degraded || holder.Current().ClientCAs.Equal(builtin) == active {
+			t.Fatalf("wanted active=%t degraded=%t, got %+v", active, degraded, snapshot.Status())
+		}
+	}
+	env.rewrite(t, body+fmt.Sprintf("  external_mtls_file: %q\n", trust))
+	writeConfigFile(t, trust, valid)
+	reload(true, false)
+	writeConfigFile(t, trust, "anchors: [")
+	reload(false, true)
+	writeConfigFile(t, trust, valid)
+	reload(true, false)
+
+	// A large combined CertificateRequest must not disrupt built-in clients.
+	cfg := holder.Current().Clone()
+	cfg.ClientCAs = builtin.Clone()
+	if snap, pool := loadExternalTrust(trust, nil, cfg.ClientCAs, 60*1024); snap.Err() == nil || !pool.Equal(builtin) {
+		t.Fatal("over-budget trust must be disabled without publishing its roots")
+	}
+	env.rewrite(t, body)
+	reload(false, false)
+}
+
+func TestReloadServeExternalDenialSurvivesRejectedBase(t *testing.T) {
+	dir := t.TempDir()
+	cert, key, _, _ := writeServerCert(t, dir, 123)
+	body := tlsConfigBody(cert, key)
+	trust := filepath.Join(dir, "trust.yaml")
+	ca := filepath.Join(dir, "ca.pem")
+	priv := writeClientCA(t, ca, "prod")
+	const uri = "spiffe://example.org/ns/billing/sa/api"
+	const valid = "anchors:\n- name: prod\n  roots_file: ca.pem\n  mappings:\n  - {uri: " + uri + ", identity: billing-api}\n"
+	writeConfigFile(t, trust, valid)
+	env := newReloadEnv(t, body+fmt.Sprintf("  external_mtls_file: %q\n", trust))
+	svc := reloadTestService(t, env.c)
+	holder := tlsHolderFor(t, env.running, svc)
+	running := env.running
+	active := holder.Current()
+	basePool := holder.base.ClientCAs.Clone()
+
+	// Capture the proof an established connection would keep.
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(uri)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(42), URIs: []*url.URL{u}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, parsePEMCertificate(t, ca), pub, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chains, err := leaf.Verify(x509.VerifyOptions{Roots: active.ClientCAs, KeyUsages: tmpl.ExtKeyUsage})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, external, reason := svc.ExternalMTLS().Verify(chains, time.Now())
+	if !external || reason != "" {
+		t.Fatalf("initial verification: external=%t reason=%q", external, reason)
+	}
+	rejectBase := func(degraded bool) {
+		t.Helper()
+		out := env.reload(t, holder, svc)
+		if out.err == nil || !slices.Equal(out.rep.results, []string{reloadRejected}) {
+			t.Fatalf("expected a rejected main reload, got %v, %v", out.err, out.rep.results)
+		}
+		if env.running != running || leafFingerprint(active) != leafFingerprint(holder.Current()) {
+			t.Fatal("rejected main configuration changed the running settings or server certificate")
+		}
+		fields := entryFor(t, out.logs, externalReloadOnlyMsg).ContextMap()
+		status := svc.ExternalMTLS().Status()
+		if fields["external_mtls_revision"] != status.Revision || fields["external_mtls_degraded"] != degraded || (status.Error != "") != degraded {
+			t.Fatalf("unexpected partial reload diagnostics: %v, status %+v", fields, status)
+		}
+	}
+
+	// The edited main config references a different trust file and an
+	// unreadable key. Only the previously accepted path may supply rules.
+	env.rewrite(t, body+fmt.Sprintf("  external_mtls_file: %q\n", trust+".new"))
+	writeConfigFile(t, key, "unfinished rotation")
+	writeConfigFile(t, trust, valid+"  deny:\n    uris: ["+uri+"]\n")
+	rejectBase(false)
+	snapshot := svc.ExternalMTLS()
+	if got := snapshot.Check(proof, time.Now()); got != "denied" {
+		t.Fatalf("existing connection: %q, want denied", got)
+	}
+	if _, _, got := snapshot.Verify(chains, time.Now()); got != "denied" || !active.ClientCAs.Equal(holder.Current().ClientCAs) {
+		t.Fatalf("new connection: %q, want denied with unchanged CA pool", got)
+	}
+	rows, _, err := svc.ListAuditEvents(t.Context(), localAdminPrincipal(), domain.AuditFilter{EventType: "external_mtls.reload"}, storage.ListPage{})
+	if err != nil || len(rows) != 2 || !strings.Contains(rows[0].Metadata, snapshot.Status().Revision) {
+		t.Fatalf("expected startup and independent reload audits, got %v, %v", rows, err)
+	}
+
+	// Even an unparsable main file must allow broken external trust to
+	// fail closed, removing all external CAs from subsequent handshakes.
+	env.rewrite(t, "log: [")
+	writeConfigFile(t, trust, "anchors: [")
+	rejectBase(true)
+	if !holder.Current().ClientCAs.Equal(basePool) || svc.ExternalMTLS().Check(proof, time.Now()) != "anchor_disabled" {
+		t.Fatal("invalid trust left external roots or live grants in place")
+	}
+}
+
 // TestReloadServeIgnoresCertPathsWithoutTLS: with TLS off the listeners hold no
-// certificate at all, so the three security.*_file settings are as unreloadable
+// certificate at all, so the security.*_file settings are as unreloadable
 // as the listen addresses — reported, never applied.
 func TestReloadServeIgnoresCertPathsWithoutTLS(t *testing.T) {
 	body := func(suffix string) string {

@@ -183,7 +183,7 @@ func TestAdminNamespaceListJSONEmpty(t *testing.T) {
 func TestAdminIdentityListJSON(t *testing.T) {
 	stub := &adminStub{identities: []*kmsv1.Identity{
 		{
-			Name: "svc", Kind: "client", HasToken: true,
+			Name: "svc", Kind: "client", HasToken: true, ExternalMtls: true,
 			Namespace: &kmsv1.NamespaceRef{Env: "prod", App: "gradethis"},
 			Certs:     []*kmsv1.IdentityCertInfo{{Serial: "s1"}, {Serial: "s2"}},
 		},
@@ -204,7 +204,8 @@ func TestAdminIdentityListJSON(t *testing.T) {
       },
       "has_token": true,
       "cert_count": 2,
-      "disabled": false
+      "disabled": false,
+      "external_mtls": true
     },
     {
       "name": "ops",
@@ -212,7 +213,8 @@ func TestAdminIdentityListJSON(t *testing.T) {
       "namespace": null,
       "has_token": false,
       "cert_count": 0,
-      "disabled": true
+      "disabled": true,
+      "external_mtls": false
     }
   ]
 }

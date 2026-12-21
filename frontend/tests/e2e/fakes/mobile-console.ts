@@ -88,6 +88,19 @@ export async function mockMobileConsole(page: Page, empty = false) {
       next_page_token: "",
     },
     posture: mobilePosture(empty),
+    "external-mtls": {
+      revision: "b".repeat(64),
+      anchors: empty
+        ? []
+        : [
+            {
+              name: "cluster-prod",
+              mappings: [
+                { uri: `spiffe://example.org/ns/prod/sa/${longName}`, identity: longName },
+              ],
+            },
+          ],
+    },
   };
   await page.route("**/api/v1/**", async (route) => {
     const endpoint = new URL(route.request().url()).pathname.replace("/api/v1/", "");

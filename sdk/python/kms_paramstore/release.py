@@ -35,6 +35,7 @@ import grpc
 from . import errors
 from ._gen import kms_pb2, kms_pb2_grpc
 from ._refs import NamespaceRef, Ref, split_display_path, to_proto_namespace, to_proto_ref
+from ._renewal import channel_epoch
 from .secret import Secret
 
 if TYPE_CHECKING:
@@ -1119,6 +1120,7 @@ class ReleaseLoader:
                             self._status, reconnects=self._reconnects
                         )
                 streams_started += 1
+                epoch = channel_epoch(self._client)
                 if self._watch_once():
                     # A usable connection may still terminate with an RPC error.
                     # Receiving any server event proves connectivity and resets the
@@ -1129,6 +1131,9 @@ class ReleaseLoader:
                         return
                 if self._stop_event.is_set() or self._graceful_watch_stop.is_set():
                     return
+                if epoch != channel_epoch(self._client):
+                    attempt = 0
+                    continue
                 cap = min(
                     self._config.reconnect_max,
                     self._config.reconnect_initial * (2 ** min(attempt, 16)),
@@ -1140,7 +1145,8 @@ class ReleaseLoader:
 
     def _watch_once(self) -> bool:
         received_event = False
-        requests = self._watch_requests()
+        stream_done = threading.Event()
+        requests = self._watch_requests(stream_done)
         call = None
         try:
             call = self._stub.WatchRelease(requests, metadata=self._client._auth_metadata())
@@ -1179,6 +1185,11 @@ class ReleaseLoader:
         except Exception:
             return received_event
         finally:
+            # gRPC may still be waiting inside next(requests) when the
+            # channel rotates. Release that thread before the next stream.
+            stream_done.set()
+            with self._ack_cond:
+                self._ack_cond.notify_all()
             with self._call_lock:
                 if self._watch_call is call:
                     self._watch_call = None
@@ -1215,7 +1226,7 @@ class ReleaseLoader:
                 self._ack_cond.notify_all()
         return True
 
-    def _watch_requests(self):
+    def _watch_requests(self, stream_done: Optional[threading.Event] = None):
         session_id = self._session_id
         stop_event = self._stop_event
         graceful_stop = self._graceful_watch_stop
@@ -1248,6 +1259,8 @@ class ReleaseLoader:
 
         while not stop_event.is_set() and not graceful_stop.is_set():
             with self._ack_cond:
+                if stream_done is not None and stream_done.is_set():
+                    return
                 updates = sorted(
                     (item for item in self._ack_latest.values() if item[0] > sent_sequence),
                     key=lambda item: item[0],

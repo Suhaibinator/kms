@@ -18,6 +18,8 @@ a local quick start. Use this index for deeper reference material.
   [Prometheus metrics](operations.md#prometheus-metrics), and retention.
 - [Deployment assets](../deploy/README.md) — the systemd unit and the
   Prometheus alerting rules that go with the sections above.
+- [External workload mTLS](external-mtls.md) — connect a Kubernetes service
+  account with cert-manager, verify access, rotate certificates and revoke trust.
 - [`security.md`](security.md) — current encryption, authentication,
   authorization, audit, and threat-boundary guarantees.
 - [`binding-keys.md`](binding-keys.md) — the `0.3.x` versioned binding-key

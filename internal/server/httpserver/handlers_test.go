@@ -1198,6 +1198,63 @@ func TestPolicies(t *testing.T) {
 	mustStatus(t, w, http.StatusOK)
 }
 
+func TestExternalMTLSAdminAPI(t *testing.T) {
+	e := newTestEnv(t)
+	const status = "/api/v1/external-mtls"
+	const toggle = "/api/v1/identities/billing-api/external-mtls"
+	const identities = "/api/v1/identities"
+	mustStatus(t, e.client(http.MethodGet, status, nil), http.StatusForbidden)
+	w := e.admin(http.MethodGet, status, nil)
+	mustStatus(t, w, http.StatusOK)
+	if anchors, ok := decodeBody(t, w)["anchors"].([]any); !ok || len(anchors) != 0 {
+		t.Fatalf("expected empty anchors array: %s", w.Body.String())
+	}
+	const diagnostic = "anchor prod: invalid CA bundle"
+	e.svc.SetExternalMTLSReloadError(diagnostic)
+	w = e.admin(http.MethodGet, status, nil)
+	mustStatus(t, w, http.StatusOK)
+	if state := decodeBody(t, w); state["last_reload_error"] != diagnostic || state["error"] != "" {
+		t.Fatalf("expected a separate automatic reload error: %s", w.Body.String())
+	}
+	e.svc.SetExternalMTLSReloadError("")
+	w = e.admin(http.MethodGet, status, nil)
+	mustStatus(t, w, http.StatusOK)
+	if _, stale := decodeBody(t, w)["last_reload_error"]; stale {
+		t.Fatalf("stale reload error: %s", w.Body.String())
+	}
+	w = e.admin(http.MethodPost, identities, map[string]any{
+		"name": "billing-api", "kind": "client", "auth_methods": []string{"external-mtls"},
+	})
+	mustStatus(t, w, http.StatusOK)
+	doc := decodeBody(t, w)
+	if doc["identity"].(map[string]any)["external_mtls"] != true || doc["token"] != nil || doc["cert"] != nil {
+		t.Fatal("expected opt-in without a local credential")
+	}
+	for _, body := range []map[string]any{{}, {"enabled": nil}, {"enabled": "false"}} {
+		mustStatus(t, e.admin(http.MethodPost, toggle, body), http.StatusBadRequest)
+	}
+	mustStatus(t, e.client(http.MethodPost, toggle, map[string]bool{"enabled": false}), http.StatusForbidden)
+	for _, enabled := range []bool{false, true} {
+		w = e.admin(http.MethodPost, toggle, map[string]bool{"enabled": enabled})
+		mustStatus(t, w, http.StatusOK)
+		if len(decodeBody(t, w)) != 0 {
+			t.Fatal("expected an empty object")
+		}
+		w = e.admin(http.MethodGet, identities, nil)
+		mustStatus(t, w, http.StatusOK)
+		var got any
+		for _, raw := range decodeBody(t, w)["identities"].([]any) {
+			id := raw.(map[string]any)
+			if id["name"] == "billing-api" {
+				got = id["external_mtls"]
+			}
+		}
+		if got != enabled {
+			t.Fatalf("external_mtls = %v, want %t", got, enabled)
+		}
+	}
+}
+
 func TestIdentities(t *testing.T) {
 	e := newTestEnv(t)
 	e.createNS("prod", "gradethis", "mtls", "token")

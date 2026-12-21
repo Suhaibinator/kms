@@ -76,6 +76,8 @@ CLASSIFIED = {
         "RotateIdentityToken": "admin-out-of-scope",
         "IssueIdentityCertificate": "admin-out-of-scope",
         "RevokeIdentityCertificate": "admin-out-of-scope",
+        "GetExternalMTLSStatus": "admin-out-of-scope",
+        "SetIdentityExternalMTLS": "admin-out-of-scope",
         "GetCACertificate": "admin-out-of-scope",
         "ListAuditEvents": "admin-out-of-scope",
         "ListSubscribers": "admin-out-of-scope",

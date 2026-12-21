@@ -290,6 +290,9 @@ type Identity struct {
 	// HasToken reports whether the identity carries a bearer-token credential.
 	// A cert-only identity has none.
 	HasToken bool
+	// ExternalMTLS allows an external CA mapping to select this client.
+	// Internal credentials are managed independently.
+	ExternalMTLS bool
 	// Certs is the identity's issued client certificates. It is populated on the
 	// admin-facing views (GetIdentityByName, ListIdentities) and left nil on the
 	// hot authentication path.

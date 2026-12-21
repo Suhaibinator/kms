@@ -250,6 +250,9 @@ func (f *fakeStore) CreateIdentity(context.Context, storage.CreateIdentityParams
 func (f *fakeStore) GetIdentityByTokenHash(context.Context, []byte) (domain.Identity, error) {
 	panic("unused")
 }
+func (f *fakeStore) GetIdentityForAuth(context.Context, string) (domain.Identity, error) {
+	panic("unused")
+}
 func (f *fakeStore) GetIdentityByName(context.Context, string) (domain.Identity, error) {
 	panic("unused")
 }
@@ -257,6 +260,9 @@ func (f *fakeStore) ListIdentities(context.Context, storage.ListPage) ([]domain.
 	panic("unused")
 }
 func (f *fakeStore) SetIdentityDisabled(context.Context, string, bool) error { panic("unused") }
+func (f *fakeStore) SetIdentityExternalMTLS(context.Context, string, bool, domain.AuditEvent) error {
+	panic("unused")
+}
 func (f *fakeStore) UpdateIdentityTokenHash(context.Context, string, []byte) error {
 	panic("unused")
 }

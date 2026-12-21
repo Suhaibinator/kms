@@ -21,6 +21,7 @@ import (
 const (
 	configReloadedMsg     = "configuration reloaded"
 	configReloadFailedMsg = "configuration reload failed; running configuration unchanged"
+	externalReloadOnlyMsg = "configuration reload failed but external mTLS reloaded from the running path with the previous TLS material"
 )
 
 // Reload results, as reported to the metrics exporter.
@@ -40,12 +41,14 @@ const (
 // The certificate, key and client-CA *contents* are always re-read when TLS
 // is on — operators rotate the files far more often than they change the
 // paths — so a SIGHUP with no config change is the cert-rotation signal. With
-// TLS off the three path settings are ignored like everything else.
+// TLS off the path settings are ignored like everything else.
 var reloadableKeys = []string{
 	"log.level",
 	"security.server_cert_file",
 	"security.server_key_file",
 	"security.client_ca_file",
+	"security.external_mtls_file",
+	"security.external_mtls_watch",
 }
 
 // reloadReporter is the metrics hook for reload outcomes; a nil reporter is
@@ -54,18 +57,24 @@ type reloadReporter interface{ ReloadResult(result string) }
 
 // reloadServe re-resolves the configuration with the startup precedence
 // (flag > env > file > default; a flag-set value therefore never changes) and
-// applies the reloadable subset all-or-nothing: the new file is parsed and
-// validated and the new TLS material is loaded into a local config before
-// anything running is touched. On any error it logs once at error level and
-// returns running unchanged.
+// stages the reloadable settings together. Even if the main configuration
+// or base TLS material is invalid, re-read external trust from the previously
+// accepted path so an unrelated error cannot prevent emergency denials.
 //
 // It returns the configuration now in effect — running with the reloadable
 // keys taken from the new resolution — for the next reload to diff against.
 func (c *CLI) reloadServe(ctx context.Context, r *settingsResolver, logger *zap.Logger, level zap.AtomicLevel,
-	holder *listenertls.Reloadable, svc *core.Service, running config.Config, rep reloadReporter) (config.Config, error) {
+	holder *serveTLS, svc *core.Service, running config.Config, rep reloadReporter) (config.Config, error) {
 	next, err := c.prepareReload(ctx, r, logger, level, holder, svc, running)
 	if err != nil {
-		logger.Error(configReloadFailedMsg, zap.Error(err))
+		if holder != nil && holder.base != nil && running.Security.ExternalMTLSFile != "" {
+			status := holder.reloadExternal(ctx, logger, svc, running.Security.ExternalMTLSFile, "sighup", nil).Status()
+			logger.Error(externalReloadOnlyMsg, zap.Error(err),
+				zap.String("external_mtls_revision", status.Revision),
+				zap.Bool("external_mtls_degraded", status.Error != ""))
+		} else {
+			logger.Error(configReloadFailedMsg, zap.Error(err))
+		}
 		if rep != nil {
 			rep.ReloadResult(reloadRejected)
 		}
@@ -78,7 +87,7 @@ func (c *CLI) reloadServe(ctx context.Context, r *settingsResolver, logger *zap.
 }
 
 func (c *CLI) prepareReload(ctx context.Context, r *settingsResolver, logger *zap.Logger, level zap.AtomicLevel,
-	holder *listenertls.Reloadable, svc *core.Service, running config.Config) (config.Config, error) {
+	holder *serveTLS, svc *core.Service, running config.Config) (config.Config, error) {
 	cfg, prov, _, err := r.resolve()
 	if err != nil {
 		return running, fmt.Errorf("loading config: %w", err)
@@ -91,40 +100,42 @@ func (c *CLI) prepareReload(ctx context.Context, r *settingsResolver, logger *za
 	// take down the listeners. The running on/off switches are used with the
 	// new paths, since tls_enabled/mtls_enabled themselves are not reloadable.
 	var (
-		derived           *tls.Config
-		certChanged       bool
-		clientCAChanged   bool
-		leafSerial        string
-		leafNotAfter      time.Time
-		tlsOn             = holder != nil
-		previousCertPrint string
+		certChanged     bool
+		clientCAChanged bool
+		leafSerial      string
+		leafNotAfter    time.Time
+		tlsOn           = holder != nil && holder.base != nil
 	)
 	if tlsOn {
 		tlsCfg := cfg
 		tlsCfg.Security.TLSEnabled = running.Security.TLSEnabled
 		tlsCfg.Security.MTLSEnabled = running.Security.MTLSEnabled
-		base, err := tlsCfg.BuildServerTLS()
+		base, legacySize, err := tlsCfg.BuildServerTLSWithSize()
 		if err != nil {
 			return running, fmt.Errorf("building TLS config: %w", err)
 		}
-		derived, err = listenertls.Build(base, svc)
+		derived, err := listenertls.Build(base, svc)
 		if err != nil {
 			return running, fmt.Errorf("building listener TLS config: %w", err)
 		}
+		// The base has passed all checks. Keep it for independent trust
+		// reloads and publish a single listener generation.
 		current := holder.Current()
-		previousCertPrint = leafFingerprint(current)
-		certChanged = previousCertPrint != leafFingerprint(derived)
-		clientCAChanged = !current.ClientCAs.Equal(derived.ClientCAs)
+		holder.base, holder.legacySize = derived, legacySize
+		holder.configureWatch(logger, cfg.Security)
+		if cfg.Security.ExternalMTLSFile != "" || running.Security.ExternalMTLSFile != "" {
+			holder.reloadExternal(ctx, logger, svc, cfg.Security.ExternalMTLSFile, "sighup", nil)
+		} else {
+			holder.SwapExternal(derived, nil, svc)
+		}
+		certChanged = leafFingerprint(current) != leafFingerprint(derived)
+		clientCAChanged = !current.ClientCAs.Equal(holder.Current().ClientCAs)
 		if leaf := leafCertificate(derived); leaf != nil {
 			leafSerial = leaf.SerialNumber.Text(16)
 			leafNotAfter = leaf.NotAfter
 		}
 	}
 
-	// Everything validated: apply.
-	if tlsOn {
-		holder.Swap(derived)
-	}
 	level.SetLevel(cfg.LogLevel())
 
 	next := running
@@ -134,6 +145,8 @@ func (c *CLI) prepareReload(ctx context.Context, r *settingsResolver, logger *za
 		next.Security.ServerCertFile = cfg.Security.ServerCertFile
 		next.Security.ServerKeyFile = cfg.Security.ServerKeyFile
 		next.Security.ClientCAFile = cfg.Security.ClientCAFile
+		next.Security.ExternalMTLSFile = cfg.Security.ExternalMTLSFile
+		next.Security.ExternalMTLSWatch = cfg.Security.ExternalMTLSWatch
 	} else {
 		applied = reloadableKeys[:1]
 	}

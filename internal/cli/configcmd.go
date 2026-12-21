@@ -35,7 +35,7 @@ func (c *CLI) configUsage() {
 
 Commands:
   show       Print the effective configuration and the source of every value.
-  validate   Resolve the configuration and run the same checks serve performs.
+  validate   Check the configuration, TLS file paths and external mTLS profiles.
 
 Both commands accept --config and every server setting flag, so they show
 exactly what serve (or init, backup, restore, ...) would use with the same
@@ -105,13 +105,13 @@ func configSettingsJSON(cfg *config.Config, prov config.Provenance) []configSett
 	return settings
 }
 
-// cmdConfigValidate resolves the configuration and runs Config.Validate, which
-// also checks that referenced TLS files exist.
+// cmdConfigValidate operates offline without opening the database. Checks
+// involving the built-in CA run on the server.
 func (c *CLI) cmdConfigValidate(args []string) int {
 	fs := c.newFlags("config validate")
 	r := c.serverSettings(fs)
 	c.setUsage(fs, "config validate [flags]",
-		"Resolve the configuration and check it the way serve does, including that referenced TLS files exist.", true)
+		"Check settings, TLS paths and external mTLS profiles offline. Verify built-in CA compatibility on the running server.", true)
 	if !c.parseFlags(fs, args) {
 		return 2
 	}
@@ -125,6 +125,16 @@ func (c *CLI) cmdConfigValidate(args []string) int {
 	if err := cfg.Validate(); err != nil {
 		return c.failErr("invalid configuration", err)
 	}
+	if file := cfg.Security.ExternalMTLSFile; file != "" {
+		base, size, err := cfg.ClientCAPool()
+		if err != nil {
+			return c.failErr("invalid configuration", err)
+		}
+		snapshot, _ := loadExternalTrust(file, nil, base, size)
+		if err := snapshot.Err(); err != nil {
+			return c.failErr("invalid configuration", fmt.Errorf("security.external_mtls_file %q: %w", file, err))
+		}
+	}
 	if c.jsonOutput() {
 		// Only the valid case reaches this point; an invalid configuration
 		// exits non-zero with the reason on stderr rather than reporting
@@ -136,6 +146,9 @@ func (c *CLI) cmdConfigValidate(args []string) int {
 		_, _ = fmt.Fprintf(c.Stdout, "configuration OK (%s)\n", path)
 	} else {
 		_, _ = fmt.Fprintln(c.Stdout, "configuration OK (no config file; defaults, environment, and flags only)")
+	}
+	if cfg.Security.ExternalMTLSFile != "" {
+		_, _ = fmt.Fprintln(c.Stdout, "Offline check excludes the built-in CA. After reload, check 'admin external-mtls status' for CA conflicts and the combined TLS name limit.")
 	}
 	return 0
 }

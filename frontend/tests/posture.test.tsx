@@ -87,6 +87,7 @@ beforeEach(() => {
   mocks.replace.mockClear();
   mocks.toast.error.mockReset();
   vi.spyOn(api, "posture").mockResolvedValue(posture());
+  vi.spyOn(api, "externalMTLS").mockResolvedValue({ revision: "", anchors: [] });
 });
 
 afterEach(() => {
@@ -94,14 +95,68 @@ afterEach(() => {
 });
 
 describe("security posture", () => {
+  it("separates a rejected automatic update from the active trust revision", async () => {
+    const status = vi.mocked(api.externalMTLS).mockResolvedValue({
+      revision: "active123",
+      last_reload_error: "Invalid replacement bundle",
+      anchors: [
+        {
+          name: "cluster-prod",
+          mappings: [{ uri: "spiffe://example.org/ns/billing/sa/api", identity: "worker" }],
+        },
+      ],
+    });
+    render(<PosturePage />);
+    const warning = await screen.findByRole("alert");
+    expect(warning).toHaveTextContent("Automatic reload rejected. Active trust is unchanged.");
+    expect(warning).toHaveTextContent("Invalid replacement bundle");
+    expect(screen.getByText("active123")).toBeVisible();
+    expect(screen.getByRole("link", { name: "worker" })).toBeVisible();
+    expect(screen.queryByText("Disabled")).toBeNull();
+
+    status.mockResolvedValue({ revision: "fixed456", anchors: [] });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByText("fixed456");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("shows disabled anchors and refreshes each external mapping separately from authentication", async () => {
+    const status = vi.mocked(api.externalMTLS).mockResolvedValue({
+      revision: "rev1",
+      anchors: [
+        { name: "staging", error: "Malformed CA bundle", mappings: [] },
+        {
+          name: "cluster-prod",
+          mappings: [{ uri: "spiffe://example.org/ns/billing/sa/api", identity: "worker" }],
+        },
+      ],
+    });
+    render(<PosturePage />);
+    expect(await screen.findByText("Disabled")).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent("Malformed CA bundle");
+    expect(screen.getByRole("link", { name: "worker" })).toHaveAttribute(
+      "href",
+      "/identities?name=worker",
+    );
+    expect(screen.getByText(/No successful connection recorded/)).toBeVisible();
+    status.mockResolvedValue({ revision: "rev2", anchors: [] });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByText("rev2");
+    expect(screen.getByText(/Trust file loaded with no workload CAs/)).toBeVisible();
+    expect(screen.queryByText("security.external_mtls_file")).toBeNull();
+    expect(screen.queryByText("staging")).toBeNull();
+    expect(screen.queryByRole("link", { name: "worker" })).toBeNull();
+  });
+
   it("renders the status cards and the three expiry tables", async () => {
     render(<PosturePage />);
 
     await screen.findByText("kek-2026-01");
+    expect(screen.getByText("security.external_mtls_file")).toBeVisible();
     expect(screen.getByText("2 generations")).toBeVisible();
     expect(screen.getByText("current")).toBeVisible();
     expect(screen.getByText("client cert required")).toBeVisible();
-    expect(screen.getByText("mTLS on")).toBeVisible();
+    expect(screen.getByText("Client CA file enabled")).toBeVisible();
     expect(screen.getByText("TLS on")).toBeVisible();
     // Go durations are rendered as the days they are: "2160h0m0s" is 90 days.
     expect(screen.getByText("90d")).toBeVisible();

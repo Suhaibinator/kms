@@ -173,7 +173,7 @@ var Settings = []Setting{
 	{
 		Key:   "security.mtls_enabled",
 		Env:   "KMS_MTLS_ENABLED",
-		Help:  "require and verify client certificates (implies tls_enabled)",
+		Help:  "add the transport CA bundle from client_ca_file to the TLS listeners (requires tls_enabled)",
 		field: boolField(func(c *Config) *bool { return &c.Security.MTLSEnabled }),
 	},
 	{
@@ -191,8 +191,20 @@ var Settings = []Setting{
 	{
 		Key:   "security.client_ca_file",
 		Env:   "KMS_CLIENT_CA_FILE",
-		Help:  "CA bundle `path` the server uses to verify client certificates (server-side; not the client's --ca)",
+		Help:  "CA bundle `path` for TLS client verification only (use external_mtls_file for identity mappings)",
 		field: stringField(func(c *Config) *string { return &c.Security.ClientCAFile }),
+	},
+	{
+		Key:   "security.external_mtls_file",
+		Env:   "KMS_EXTERNAL_MTLS_FILE",
+		Help:  "YAML file `path` for external client CAs and SPIFFE identity mappings (requires tls_enabled)",
+		field: stringField(func(c *Config) *string { return &c.Security.ExternalMTLSFile }),
+	},
+	{
+		Key:   "security.external_mtls_watch",
+		Env:   "KMS_EXTERNAL_MTLS_WATCH",
+		Help:  "automatically reload the external mTLS trust file and CA bundles, retaining active trust on invalid updates",
+		field: boolField(func(c *Config) *bool { return &c.Security.ExternalMTLSWatch }),
 	},
 	{
 		Key:   "security.trust_proxy_headers",

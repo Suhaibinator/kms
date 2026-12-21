@@ -121,7 +121,7 @@ func (w *wrappedStream) Context() context.Context { return w.ctx }
 
 // authenticate hands the caller's raw credentials to core.ResolvePrincipal and
 // stashes the resulting principal in the context. Both a client certificate
-// (chain-verified by the TLS handshake against the built-in CA pool) and a
+// (chain-verified by the TLS handshake against the selected client CA pool) and a
 // bearer token are passed when present: core verifies them independently, and a
 // caller holding both gets an mTLS-method principal that retains its token.
 // Admin identities are admitted only when they present both while
@@ -131,13 +131,19 @@ func (w *wrappedStream) Context() context.Context { return w.ctx }
 func (s *Server) authenticate(ctx context.Context, reqID string) (context.Context, error) {
 	md, _ := metadata.FromIncomingContext(ctx)
 	remoteAddr := remoteAddrFrom(ctx)
-	pr, err := s.svc.ResolvePrincipal(ctx, core.CredentialInput{
+	in := core.CredentialInput{
 		Token:      bearerToken(md),
 		PeerCert:   peerCertFromContext(ctx),
 		RemoteAddr: remoteAddr,
 		UserAgent:  firstMD(md, "user-agent"),
 		RequestID:  reqID,
-	})
+	}
+	if p, ok := peer.FromContext(ctx); ok {
+		if bound, ok := p.AuthInfo.(boundTLSInfo); ok {
+			bound.conn.Credentials(&in, &bound.State)
+		}
+	}
+	pr, err := s.svc.ResolvePrincipal(ctx, in)
 	if err != nil {
 		return ctx, status.Error(codes.Unauthenticated, "unauthenticated")
 	}
@@ -154,8 +160,13 @@ func peerCertFromContext(ctx context.Context) *x509.Certificate {
 	if !ok || p.AuthInfo == nil {
 		return nil
 	}
-	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
-	if !ok {
+	var tlsInfo credentials.TLSInfo
+	switch info := p.AuthInfo.(type) {
+	case credentials.TLSInfo:
+		tlsInfo = info
+	case boundTLSInfo:
+		tlsInfo = info.TLSInfo
+	default:
 		return nil
 	}
 	// Require a verified chain, not mere presence: only a certificate that

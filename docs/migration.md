@@ -14,6 +14,26 @@ when gradethis builds and runs with no dependency on
 > from exact baseline 3. Other physical schemas and stamps are rejected without
 > mutation.
 
+## Upgrade to baseline 6 for external mTLS
+
+Before opening an existing database with the new binary, stop KMS and take a
+[verified backup](operations.md#backups) using the previous binary. Keep the
+matching master key separately, along with the previous binary and
+configuration. Verify that the backup can be restored in isolation.
+
+The server upgrades exact baselines 3, 4 (including the variant missing the
+disconnect index) and 5 to baseline 6 in one transaction. This happens even
+when external mTLS is off. Existing identities start with external access
+disabled. Store the external trust file and CA bundles in your deployment
+configuration. They are separate from the SQLite backup.
+
+To roll back just the feature, [disable external trust](external-mtls.md#rollback)
+and keep the current binary and database. Older binaries cannot open baseline
+6. For a binary downgrade, stop KMS, preserve the upgraded database and restore
+the pre-upgrade backup with the previous binary, configuration and matching
+key. Account for any writes since the backup, including revocations, before
+reopening access.
+
 ## Upgrade baseline 3 for instance pinning
 
 Stop KMS and take a backup with the previous binary. Start the updated server

@@ -32,6 +32,8 @@ func (c *CLI) cmdAdmin(args []string) int {
 		return c.cmdAdminNamespace(rest)
 	case "identity", "id":
 		return c.cmdAdminIdentity(rest)
+	case "external-mtls":
+		return c.cmdExternalMTLSStatus(rest)
 	case "policy":
 		return c.cmdAdminPolicy(rest)
 	case "ca":
@@ -61,6 +63,11 @@ Namespaces:
 Identities:
   identity create NAME       Create application credentials; mTLS by default
                              (--kind, --namespace, --auth, --ttl, --out).
+                             Use --auth external-mtls to register a client
+                             without creating a local token or key.
+  identity external-mtls NAME enable|disable
+                             Allow or block external CA mappings for a client.
+  external-mtls status       Show the current external CAs and URI mappings.
   identity issue-cert NAME   Issue replacement/additional application mTLS credentials
                              (--ttl, --out).
   identity revoke-cert NAME  Revoke one certificate (--serial).
@@ -287,7 +294,7 @@ func (c *CLI) cmdNamespaceList(args []string) int {
 
 func (c *CLI) cmdAdminIdentity(args []string) int {
 	if len(args) == 0 {
-		return c.failUsage("admin identity requires an action (create|issue-cert|revoke-cert|rotate|revoke|list)")
+		return c.failUsage("admin identity requires an action (create|external-mtls|issue-cert|revoke-cert|rotate|revoke|list)")
 	}
 	action, rest := args[0], args[1:]
 	switch action {
@@ -296,6 +303,8 @@ func (c *CLI) cmdAdminIdentity(args []string) int {
 		return 0
 	case "create":
 		return c.cmdIdentityCreate(rest)
+	case "external-mtls":
+		return c.cmdIdentityExternalMTLS(rest)
 	case "issue-cert":
 		return c.cmdIdentityIssueCert(rest)
 	case "revoke-cert":
@@ -316,7 +325,7 @@ func (c *CLI) cmdIdentityCreate(args []string) int {
 	cf := addConnFlags(c, fs)
 	kind := fs.String("kind", "client", "identity `kind` (client|admin); an admin receives a one-time bearer token only, its client certificate is issued offline with \"admin-cert issue\"")
 	namespace := fs.String("namespace", "", "home namespace `env/app` (optional)")
-	auth := fs.String("auth", "", "credential `method` to create for the application: mtls, token, or both (default mtls; admin identities are token-only)")
+	auth := fs.String("auth", "", "credential `method` for the application: mtls (default), token, both, or external-mtls (no credential issued). Admin identities require token.")
 	ttl := fs.String("ttl", "", "certificate `lifetime` (e.g. 90d, 720h); default 90d")
 	outDir := fs.String("out", "", "`directory` for one-time application client credentials (NAME.crt/NAME.key); recommended")
 	c.setUsage(fs, "admin identity create NAME [flags]",
@@ -336,6 +345,9 @@ func (c *CLI) cmdIdentityCreate(args []string) int {
 	methods, err := identityAuthMethods(*kind, *auth)
 	if err != nil {
 		return c.failUsage("%v", err)
+	}
+	if *auth == "external-mtls" && (*ttl != "" || *outDir != "") {
+		return c.failUsage("--auth external-mtls registers a client without issuing credentials. Omit --ttl and --out")
 	}
 	ttlSeconds, err := parseTTLSeconds(*ttl)
 	if err != nil {
@@ -388,6 +400,12 @@ func (c *CLI) cmdIdentityCreate(args []string) int {
 func (c *CLI) writeCreatedIdentityResult(name, kind string, methods []string, certOutput *reservedCertBundle, resp *kmsv1.CreateIdentityResponse) error {
 	if resp == nil {
 		return fmt.Errorf("server returned no identity result")
+	}
+	if hasAuthMethod(methods, "external-mtls") {
+		if !resp.GetIdentity().GetExternalMtls() || resp.Token != "" || resp.Cert != nil {
+			return fmt.Errorf("unexpected external mTLS registration result. Check the identity and its credentials before retrying")
+		}
+		c.info("Match the workload's SPIFFE URI to %q in the external mTLS file, reload KMS and verify with whoami.", name)
 	}
 	// Persist one-time private-key material before writing informational
 	// stdout. A broken pipe must not discard an already-enrolled key when a
@@ -688,12 +706,13 @@ func (c *CLI) cmdIdentityList(args []string) int {
 		for _, id := range resp.Identities {
 			if c.jsonOutput() {
 				items = append(items, identityJSON{
-					Name:      id.GetName(),
-					Kind:      id.GetKind(),
-					Namespace: namespaceRefToJSON(id.GetNamespace()),
-					HasToken:  id.GetHasToken(),
-					CertCount: len(id.GetCerts()),
-					Disabled:  id.GetDisabled(),
+					Name:         id.GetName(),
+					Kind:         id.GetKind(),
+					Namespace:    namespaceRefToJSON(id.GetNamespace()),
+					HasToken:     id.GetHasToken(),
+					CertCount:    len(id.GetCerts()),
+					Disabled:     id.GetDisabled(),
+					ExternalMTLS: id.GetExternalMtls(),
 				})
 				continue
 			}
@@ -706,6 +725,7 @@ func (c *CLI) cmdIdentityList(args []string) int {
 				strconv.FormatBool(id.GetHasToken()),
 				strconv.Itoa(len(id.GetCerts())),
 				strconv.FormatBool(id.GetDisabled()),
+				strconv.FormatBool(id.GetExternalMtls()),
 			})
 		}
 		if token = resp.NextPageToken; token == "" {
@@ -715,7 +735,7 @@ func (c *CLI) cmdIdentityList(args []string) int {
 	if c.jsonOutput() {
 		return c.printList(items, "")
 	}
-	c.printTable([]string{"NAME", "KIND", "NAMESPACE", "TOKEN", "CERTS", "DISABLED"}, rows)
+	c.printTable([]string{"NAME", "KIND", "NAMESPACE", "TOKEN", "CERTS", "DISABLED", "EXTERNAL-MTLS"}, rows)
 	return 0
 }
 
@@ -1012,12 +1032,13 @@ type deletedNamespaceJSON struct {
 }
 
 type identityJSON struct {
-	Name      string            `json:"name"`
-	Kind      string            `json:"kind"`
-	Namespace *namespaceRefJSON `json:"namespace"`
-	HasToken  bool              `json:"has_token"`
-	CertCount int               `json:"cert_count"`
-	Disabled  bool              `json:"disabled"`
+	Name         string            `json:"name"`
+	Kind         string            `json:"kind"`
+	Namespace    *namespaceRefJSON `json:"namespace"`
+	HasToken     bool              `json:"has_token"`
+	CertCount    int               `json:"cert_count"`
+	Disabled     bool              `json:"disabled"`
+	ExternalMTLS bool              `json:"external_mtls"`
 }
 
 // certFilesJSON names a one-time credential pair by path. It never carries PEM
@@ -1112,8 +1133,10 @@ func authFlagToMethods(auth string) ([]string, error) {
 		return []string{"token"}, nil
 	case "both":
 		return []string{"mtls", "token"}, nil
+	case "external-mtls":
+		return []string{auth}, nil
 	default:
-		return nil, fmt.Errorf("--auth must be mtls, token, or both")
+		return nil, fmt.Errorf("--auth must be mtls, token, both, or external-mtls")
 	}
 }
 
@@ -1132,7 +1155,7 @@ func identityAuthMethods(kind, auth string) ([]string, error) {
 		return nil, fmt.Errorf("--auth %s is not available for --kind admin: issue the admin client certificate on the server host with "+
 			`"parameter-store admin-cert issue NAME --out DIR"`, auth)
 	default:
-		return nil, fmt.Errorf("--auth must be mtls, token, or both")
+		return nil, fmt.Errorf("--kind admin supports only --auth token")
 	}
 }
 

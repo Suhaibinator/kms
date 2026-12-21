@@ -23,8 +23,12 @@ import (
 	"github.com/Suhaibinator/kms/internal/fileutil"
 )
 
-// Baseline 4 adds process-scoped release sessions; baseline 3 upgrades atomically.
-const schemaVersion = 5
+// Baseline 6 adds explicit, default-off external mTLS eligibility.
+const schemaVersion = 6
+
+// Use identical SQLite DDL for new databases and upgrades. Rebuilding identities
+// would risk cascading deletes of enrolled certificates through their foreign key.
+const addExternalMTLSColumn = "ALTER TABLE identities ADD COLUMN external_mtls INTEGER NOT NULL DEFAULT 0 CHECK (external_mtls IN (0, 1) AND (external_mtls = 0 OR kind = 'client'))"
 
 // tsLayout is a fixed-width RFC3339 UTC layout with nanosecond precision. Unlike
 // time.RFC3339Nano it never trims trailing zeros, so every stored timestamp has
@@ -203,7 +207,7 @@ func OpenWithOptions(path string, opts Options) (*SQLStore, error) {
 	if initialize {
 		err = initializeBaseline(db)
 	} else {
-		err = upgradeSecretTokenSchema(db)
+		err = upgradeBaseline(db)
 	}
 	if err == nil {
 		// Recover from a crash after a logically committed purge but before its
@@ -292,11 +296,20 @@ func readBaselineSchema(db *gorm.DB) ([]baselineSchemaObject, error) {
 }
 
 func materializeBaseline(tx *gorm.DB) error {
+	return materializeSchema(tx, schemaVersion)
+}
+
+func materializeSchema(tx *gorm.DB, version int) error {
 	if err := tx.AutoMigrate(&schemaMigrationModel{}); err != nil {
 		return fmt.Errorf("create schema version table: %w", err)
 	}
 	if err := tx.AutoMigrate(autoMigrateModels...); err != nil {
 		return fmt.Errorf("create 0.3.x baseline: %w", err)
+	}
+	if version >= 6 {
+		if err := tx.Exec(addExternalMTLSColumn).Error; err != nil {
+			return fmt.Errorf("create external mTLS eligibility column: %w", err)
+		}
 	}
 	if err := tx.Exec(changeLogDDL).Error; err != nil {
 		return fmt.Errorf("create change_log: %w", err)
@@ -307,17 +320,17 @@ func materializeBaseline(tx *gorm.DB) error {
 	if err := tx.Exec(changeLogNamespaceIndexDDL).Error; err != nil {
 		return fmt.Errorf("create change_log namespace index: %w", err)
 	}
-	if err := tx.Create(&schemaMigrationModel{Version: schemaVersion, AppliedAt: fmtTime(time.Now())}).Error; err != nil {
+	if err := tx.Create(&schemaMigrationModel{Version: version, AppliedAt: fmtTime(time.Now())}).Error; err != nil {
 		return fmt.Errorf("record schema version: %w", err)
 	}
 	return nil
 }
 
 func referenceBaselineSchema() ([]baselineSchemaObject, error) {
-	return referenceSchema(false)
+	return referenceSchema(schemaVersion)
 }
 
-func referenceSchema(legacy bool) ([]baselineSchemaObject, error) {
+func referenceSchema(version int) ([]baselineSchemaObject, error) {
 	// Shared in-memory databases are keyed by name. A timestamp is not unique
 	// enough here: Windows clocks can return the same value to concurrent calls,
 	// making otherwise independent verifiers race over one schema_migrations
@@ -336,11 +349,11 @@ func referenceSchema(legacy bool) ([]baselineSchemaObject, error) {
 		return nil, fmt.Errorf("access baseline verifier: %w", err)
 	}
 	defer func() { _ = sqlDB.Close() }()
-	if err := db.Transaction(materializeBaseline); err != nil {
+	if err := db.Transaction(func(tx *gorm.DB) error { return materializeSchema(tx, version) }); err != nil {
 		return nil, fmt.Errorf("materialize baseline verifier: %w", err)
 	}
 	schema, err := readBaselineSchema(db)
-	if legacy {
+	if version == 1 {
 		for i := range schema {
 			switch schema[i].Name {
 			case "secrets":

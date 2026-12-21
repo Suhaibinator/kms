@@ -889,6 +889,9 @@ func (s *fakeStore) setPurgeResultErr(err error) {
 func (s *fakeStore) CreateIdentity(_ context.Context, params storage.CreateIdentityParams) (domain.Identity, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := params.Validate(); err != nil {
+		return domain.Identity{}, err
+	}
 	if _, ok := s.identities[params.Name]; ok {
 		return domain.Identity{}, domain.Errorf(domain.ErrAlreadyExists, "identity %s", params.Name)
 	}
@@ -897,21 +900,25 @@ func (s *fakeStore) CreateIdentity(_ context.Context, params storage.CreateIdent
 			return domain.Identity{}, domain.Errorf(domain.ErrNotFound, "namespace %s", *params.Namespace)
 		}
 	}
+	if params.Cert != nil {
+		if _, exists := s.certs[params.Cert.Serial]; exists {
+			return domain.Identity{}, domain.Errorf(domain.ErrAlreadyExists, "certificate %s", params.Cert.Serial)
+		}
+	}
+	if params.Audit != nil && s.appendAuditLocked(*params.Audit) != nil {
+		return domain.Identity{}, storage.ErrRequiredAuditUnavailable
+	}
 	s.nextID++
 	fi := &fakeIdentity{id: domain.Identity{
 		ID: s.nextID, Name: params.Name, Kind: params.Kind, CreatedAt: time.Now().UTC(),
 		Namespace: params.Namespace, HasToken: params.TokenHash != nil,
+		ExternalMTLS: params.ExternalMTLS,
 	}}
 	s.identities[params.Name] = fi
 	if params.TokenHash != nil {
 		s.byToken[hexKey(params.TokenHash)] = params.Name
 	}
 	if params.Cert != nil {
-		if _, exists := s.certs[params.Cert.Serial]; exists {
-			delete(s.identities, params.Name)
-			delete(s.byToken, hexKey(params.TokenHash))
-			return domain.Identity{}, domain.Errorf(domain.ErrAlreadyExists, "certificate %s", params.Cert.Serial)
-		}
 		fi.certs = append(fi.certs, *params.Cert)
 		s.certs[params.Cert.Serial] = params.Name
 	}
@@ -927,6 +934,16 @@ func (s *fakeStore) GetIdentityByTokenHash(_ context.Context, tokenHash []byte) 
 	}
 	// Hot auth path: namespace binding + has_token, but no cert summaries.
 	return s.identities[name].id, nil
+}
+
+func (s *fakeStore) GetIdentityForAuth(_ context.Context, name string) (domain.Identity, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fi, ok := s.identities[name]
+	if !ok {
+		return domain.Identity{}, domain.Errorf(domain.ErrNotFound, "identity %s", name)
+	}
+	return fi.id, nil
 }
 
 func (s *fakeStore) GetIdentityByName(_ context.Context, name string) (domain.Identity, error) {
@@ -962,6 +979,26 @@ func (s *fakeStore) SetIdentityDisabled(_ context.Context, name string, disabled
 		return domain.Errorf(domain.ErrNotFound, "identity %s", name)
 	}
 	fi.id.Disabled = disabled
+	return nil
+}
+
+func (s *fakeStore) SetIdentityExternalMTLS(_ context.Context, name string, enabled bool, audit domain.AuditEvent) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	fi, ok := s.identities[name]
+	if !ok {
+		return domain.ErrNotFound
+	}
+	if fi.id.Kind != domain.IdentityKindClient {
+		return domain.ErrInvalidArgument
+	}
+	if err := storage.ValidateIdentityAudit(name, audit); err != nil {
+		return err
+	}
+	if err := s.appendAuditLocked(audit); err != nil {
+		return storage.ErrRequiredAuditUnavailable
+	}
+	fi.id.ExternalMTLS = enabled
 	return nil
 }
 
@@ -1156,6 +1193,10 @@ func (s *fakeStore) DeleteWithAudit(ctx context.Context, m storage.DestructiveMu
 func (s *fakeStore) AppendAudit(_ context.Context, ev domain.AuditEvent) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.appendAuditLocked(ev)
+}
+
+func (s *fakeStore) appendAuditLocked(ev domain.AuditEvent) error {
 	if s.auditErr != nil {
 		return s.auditErr
 	}

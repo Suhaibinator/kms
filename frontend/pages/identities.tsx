@@ -10,6 +10,12 @@ import {
   useBulkSelection,
 } from "@/components/BulkSelection";
 import CopyButton from "@/components/CopyButton";
+import {
+  ExternalMappings,
+  ExternalReview,
+  ExternalSetup,
+  useExternalMTLS,
+} from "@/components/ExternalMTLS";
 import { NamespaceIdent } from "@/components/Ident";
 import { Icon } from "@/components/icons";
 import { ConfirmDialog, Modal } from "@/components/Modal";
@@ -150,11 +156,12 @@ interface Credentials {
 type IdentityMode = "application" | "unbound" | "admin";
 
 const WIZARD_STEPS = ["Application", "Authentication", "Save credentials", "Integrate"];
+const EXTERNAL_STEPS = ["Application", "Authentication", "Map certificate", "Verify"];
 
-function WizardProgress({ current }: { current: number }) {
+function WizardProgress({ current, external = false }: { current: number; external?: boolean }) {
   return (
     <ol className="wizard-steps" aria-label="Connect application progress">
-      {WIZARD_STEPS.map((label, index) => {
+      {(external ? EXTERNAL_STEPS : WIZARD_STEPS).map((label, index) => {
         const number = index + 1;
         const state = number < current ? "complete" : number === current ? "current" : "upcoming";
         return (
@@ -180,8 +187,8 @@ function CertificateRoles({ compact = false }: { compact?: boolean }) {
       <div className="certificate-map-heading">
         <h2>Three certificate roles</h2>
         <span className="faint text-sm">
-          For mTLS, only the first pair is delivered to the application; trust roots are managed
-          separately.
+          For mTLS, the application holds its own certificate and key. The operator manages trust
+          roots separately.
         </span>
       </div>
       <div className="certificate-role-grid">
@@ -189,17 +196,16 @@ function CertificateRoles({ compact = false }: { compact?: boolean }) {
           <span className="certificate-role-label">Application holds</span>
           <strong>Per-application client certificate + key</strong>
           <span>
-            KMS generates both and returns them once through the admin surface; it does not persist
-            the key. The workload presents <code>app.crt</code> and proves possession of{" "}
-            <code>app.key</code> during TLS without transmitting the key.
+            KMS returns each new pair once. With an external CA, the workload supplies its own
+            certificate and keeps the private key.
           </span>
         </div>
         <div className="certificate-role">
           <span className="certificate-role-label">KMS trusts</span>
-          <strong>Built-in client-issuing CA</strong>
+          <strong>Built-in or external client CA</strong>
           <span>
-            KMS creates and stores this CA in its database, then uses it to verify application
-            certificates.
+            KMS verifies its own issued certificates. External certificates also need a configured
+            CA, an exact URI mapping and an enabled client.
           </span>
         </div>
         <div className="certificate-role">
@@ -280,7 +286,16 @@ export default function IdentitiesPage() {
   const [name, setName] = useState("");
   const [identityMode, setIdentityMode] = useState<IdentityMode>("application");
   const [bindNs, setBindNs] = useState<NamespaceSelection>(NO_NS);
-  const [methods, setMethods] = useState<AuthMethod[]>(["mtls"]);
+  const [localMethods, setLocalMethods] = useState<AuthMethod[]>(["mtls"]);
+  const [external, setExternal] = useState(false);
+  // Preserve local choices while external authentication suppresses issuance.
+  const methods: AuthMethod[] = external ? [] : localMethods;
+  const [externalTarget, setExternalTarget] = useState<Identity | null>(null);
+  const [externalStep, setExternalStep] = useState<"manage" | "map" | "verify">("manage");
+  const [confirmDisable, setConfirmDisable] = useState(false);
+  const trust = useExternalMTLS(
+    externalTarget !== null || (createOpen && createStep === 2 && external),
+  );
   const [certDays, setCertDays] = useState(String(DEFAULT_CERT_DAYS));
   const [saving, setSaving] = useState(false);
   // The server's own verdict on the name (a duplicate), cleared on every edit.
@@ -402,7 +417,12 @@ export default function IdentitiesPage() {
     [bindNs, namespaces],
   );
   const allowedMethods = selectedNamespace?.allowed_auth_methods ?? [];
-  const incompatibleMethods = methods.filter((method) => !allowedMethods.includes(method));
+  const externalAllowed =
+    identityMode === "unbound" ||
+    (identityMode === "application" && allowedMethods.includes("mtls"));
+  const incompatibleMethods = (external ? ["mtls" as const] : methods).filter(
+    (method) => !allowedMethods.includes(method),
+  );
   const authConflict =
     identityMode === "application" && selectedNamespace !== null && incompatibleMethods.length > 0;
 
@@ -417,7 +437,13 @@ export default function IdentitiesPage() {
         : (firstError(validateEnv(bindNs.env), validateApp(bindNs.app)) ??
           (selectedNamespace ? null : "Choose an existing namespace."))
       : null;
-  const methodsProblem = methods.length === 0 ? "Select at least one credential method." : null;
+  const methodsProblem = external
+    ? !trust.status
+      ? "Check the current external mappings before registering."
+      : null
+    : methods.length === 0
+      ? "Select at least one credential method."
+      : null;
   const certDaysProblem = methods.includes("mtls") ? certDaysError(certDays) : null;
   const nameError = wizardErrors.shown("name", nameProblem) ?? serverNameError;
   const bindError = wizardErrors.shown("bind", bindProblem);
@@ -451,6 +477,7 @@ export default function IdentitiesPage() {
     setName("");
     setServerNameError(null);
     setIdentityMode("application");
+    setExternal(false);
     setBindNs(prefill ?? NO_NS);
     setOpenedBind(prefill ?? NO_NS);
     const namespace = namespaces.find((ns) => ns.env === prefill?.env && ns.app === prefill?.app);
@@ -461,7 +488,7 @@ export default function IdentitiesPage() {
         : accepted.includes("mtls")
           ? "mtls"
           : accepted[0];
-    setMethods(method ? [method] : []);
+    setLocalMethods(method ? [method] : []);
     setCertDays(String(DEFAULT_CERT_DAYS));
     wizardErrors.reset();
     setCreateStep(1);
@@ -507,8 +534,9 @@ export default function IdentitiesPage() {
 
   function changeIdentityMode(mode: IdentityMode) {
     setIdentityMode(mode);
+    setExternal(false);
     setBindNs(NO_NS);
-    setMethods(mode === "admin" ? ["token"] : ["mtls"]);
+    setLocalMethods(mode === "admin" ? ["token"] : ["mtls"]);
   }
 
   function toggleMethod(method: AuthMethod, on: boolean) {
@@ -516,10 +544,11 @@ export default function IdentitiesPage() {
     // the checkbox is disabled. Ignore the toggle rather than build a payload
     // the server will refuse.
     if (identityMode === "admin" && method === "mtls") return;
+    setExternal(false);
     const set = new Set(methods);
     if (on) set.add(method);
     else set.delete(method);
-    setMethods([...set]);
+    setLocalMethods([...set]);
   }
 
   function continueToAuthentication() {
@@ -535,6 +564,7 @@ export default function IdentitiesPage() {
   }
 
   async function onCreate() {
+    if (saving) return;
     const n = name.trim();
     wizardErrors.markAllTouched();
     if (nameProblem || bindProblem) {
@@ -559,7 +589,7 @@ export default function IdentitiesPage() {
         name: n,
         kind: identityMode === "admin" ? "admin" : "client",
         namespace,
-        auth_methods: methods,
+        auth_methods: external ? ["external-mtls"] : methods,
         cert_ttl_seconds: ttlSeconds,
       });
       setCreateOpen(false);
@@ -573,10 +603,18 @@ export default function IdentitiesPage() {
       if (destination) {
         const target = new URL(destination, "https://console.invalid");
         const preferred = prefill.authMethod === "token" ? "token" : "mtls";
-        target.searchParams.set("authMethod", methods.includes(preferred) ? preferred : methods[0]);
+        target.searchParams.set(
+          "authMethod",
+          external ? "mtls" : methods.includes(preferred) ? preferred : methods[0],
+        );
         setCredentialReturnTo(`${target.pathname}${target.search}${target.hash}`);
       } else {
         setCredentialReturnTo(null);
+      }
+      if (external) {
+        setExternalTarget(res.identity);
+        setExternalStep("map");
+        return;
       }
       setCredentials({
         name: res.identity.name,
@@ -602,6 +640,27 @@ export default function IdentitiesPage() {
       } else {
         toast.error(err, "Failed to create identity");
       }
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function changeExternalAccess(enabled: boolean) {
+    if (externalTarget?.kind !== "client" || saving) return;
+    setSaving(true);
+    try {
+      await api.setIdentityExternalMTLS(externalTarget.name, enabled);
+      setConfirmDisable(false);
+      if (enabled) {
+        setExternalTarget({ ...externalTarget, external_mtls: true });
+        setExternalStep("map");
+      } else {
+        setExternalTarget(null);
+        toast.success("External mTLS disabled", externalTarget.name);
+      }
+      await load(paging.pageToken);
+    } catch (err) {
+      toast.error(err, "Could not update external mTLS");
     } finally {
       setSaving(false);
     }
@@ -746,6 +805,25 @@ export default function IdentitiesPage() {
     paging.reset();
     await load("");
   }
+
+  function closeExternal() {
+    setExternalTarget(null);
+    setCredentialReturnTo(null);
+    void load(paging.pageToken);
+  }
+
+  const externalReason = externalTarget
+    ? unavailableMethodReason(
+        "mtls",
+        identityMethodAvailability(
+          externalTarget,
+          "mtls",
+          namespaces,
+          namespacesLoading,
+          namespacesError,
+        ),
+      )
+    : "";
 
   const sortedIdentities = sort.apply(identities);
   // A revoked identity has nothing left to revoke, so it is never selectable.
@@ -899,12 +977,15 @@ export default function IdentitiesPage() {
                     <td data-label="Credentials">
                       <div className="row-wrap">
                         {id.has_token ? <Badge kind="neutral">token</Badge> : null}
+                        {id.external_mtls ? <Badge kind="accent">External CA</Badge> : null}
                         {certCount > 0 ? (
                           <Badge kind="accent">
                             {certCount} cert{certCount === 1 ? "" : "s"}
                           </Badge>
                         ) : null}
-                        {!id.has_token && certCount === 0 ? <span className="faint">—</span> : null}
+                        {!id.has_token && !id.external_mtls && certCount === 0 ? (
+                          <span className="faint">—</span>
+                        ) : null}
                       </div>
                     </td>
                     <td data-label="Status">
@@ -946,6 +1027,19 @@ export default function IdentitiesPage() {
                             </Button>
                           }
                           items={[
+                            ...(viewer?.kind === "admin" && id.kind === "client"
+                              ? [
+                                  {
+                                    key: "external",
+                                    label: "External mTLS",
+                                    onSelect: () => {
+                                      setExternalTarget(id);
+                                      setCredentialReturnTo(null);
+                                      setExternalStep("manage");
+                                    },
+                                  },
+                                ]
+                              : []),
                             ...(id.has_token
                               ? [
                                   {
@@ -1067,15 +1161,17 @@ export default function IdentitiesPage() {
                 disabled={createBlockedReason !== null}
                 loading={saving}
               >
-                {identityMode === "application"
-                  ? "Create application credentials"
-                  : "Create identity credentials"}
+                {external
+                  ? "Register client"
+                  : identityMode === "application"
+                    ? "Create application credentials"
+                    : "Create identity credentials"}
               </Button>
             )}
           </>
         )}
       >
-        <WizardProgress current={createStep} />
+        <WizardProgress current={createStep} external={external} />
         <form
           ref={wizardFocus.formRef}
           onSubmit={(event) => {
@@ -1238,12 +1334,16 @@ export default function IdentitiesPage() {
                   )
                 }
               >
-                <div className="auth-choice auth-choice-recommended">
+                <div
+                  className={
+                    methods.includes("mtls") ? "auth-choice auth-choice-recommended" : "auth-choice"
+                  }
+                >
                   <div className="checkbox-row">
                     <Checkbox
                       id="new-mtls"
                       checked={identityMode !== "admin" && methods.includes("mtls")}
-                      disabled={identityMode === "admin"}
+                      disabled={saving || identityMode === "admin"}
                       onCheckedChange={(checked) => toggleMethod("mtls", checked)}
                     />
                     <label htmlFor="new-mtls">
@@ -1262,12 +1362,32 @@ export default function IdentitiesPage() {
                     </label>
                   </div>
                 </div>
+                {viewer?.kind === "admin" && identityMode !== "admin" ? (
+                  <div className={external ? "auth-choice auth-choice-recommended" : "auth-choice"}>
+                    <div className="checkbox-row">
+                      <Checkbox
+                        id="new-external"
+                        checked={external}
+                        disabled={saving || (!externalAllowed && !external)}
+                        onCheckedChange={setExternal}
+                      />
+                      <label htmlFor="new-external">
+                        <strong>External CA</strong>
+                        <span className="faint text-sm">
+                          {externalAllowed
+                            ? "Use a workload certificate from cert-manager or another configured CA. KMS issues no credentials. Uncheck to restore your previous choices."
+                            : "The bound namespace must accept mTLS to use a workload certificate."}
+                        </span>
+                      </label>
+                    </div>
+                  </div>
+                ) : null}
                 <div className="auth-choice">
                   <div className="checkbox-row">
                     <Checkbox
                       id="new-token"
                       checked={methods.includes("token")}
-                      disabled={identityMode === "admin"}
+                      disabled={saving || identityMode === "admin"}
                       onCheckedChange={(checked) => toggleMethod("token", checked)}
                     />
                     <label htmlFor="new-token">
@@ -1310,7 +1430,9 @@ export default function IdentitiesPage() {
                 </Field>
               ) : null}
 
-              {methods.includes("mtls") ? (
+              {external ? (
+                <ExternalReview trust={trust} name={name.trim()} namespace={selectedNamespace} />
+              ) : methods.includes("mtls") ? (
                 <CertificateRoles compact />
               ) : (
                 <TokenCredentialRoles compact />
@@ -1319,6 +1441,110 @@ export default function IdentitiesPage() {
           )}
         </form>
       </Modal>
+
+      <Modal
+        mobileFullScreen
+        wide
+        open={externalTarget !== null}
+        title={`External mTLS — ${externalTarget?.name ?? ""}`}
+        onClose={closeExternal}
+        dismissible={!saving}
+        footer={
+          externalStep === "manage" ? (
+            <>
+              <Button variant="outline" onClick={closeExternal} disabled={saving}>
+                Close
+              </Button>
+              {externalTarget?.external_mtls ? (
+                <>
+                  <Button variant="destructive" onClick={() => setConfirmDisable(true)}>
+                    Disable external mTLS
+                  </Button>
+                  <Button onClick={() => setExternalStep("map")}>Map certificate</Button>
+                </>
+              ) : (
+                <Button
+                  disabled={!trust.status || Boolean(externalReason)}
+                  loading={saving}
+                  onClick={() => void changeExternalAccess(true)}
+                >
+                  Enable external mTLS
+                </Button>
+              )}
+            </>
+          ) : externalStep === "map" ? (
+            <>
+              <Button variant="outline" onClick={closeExternal}>
+                Close
+              </Button>
+              <Button onClick={() => setExternalStep("verify")}>Verify connection</Button>
+            </>
+          ) : (
+            <>
+              <Button variant="outline" onClick={() => setExternalStep("map")}>
+                Back
+              </Button>
+              {credentialReturnTo ? (
+                <ButtonLink href={credentialReturnTo}>Continue connecting</ButtonLink>
+              ) : (
+                <Button onClick={closeExternal}>Done</Button>
+              )}
+            </>
+          )
+        }
+      >
+        {externalTarget ? (
+          externalStep === "manage" ? (
+            <>
+              {externalReason ? (
+                <div role="alert" className="warn-panel mb-4">
+                  {externalReason}
+                </div>
+              ) : null}
+              {externalTarget.external_mtls ? (
+                <>
+                  <p className="mb-4">
+                    External mTLS is enabled. A trusted workload still needs a matching URI.
+                    Existing KMS credentials remain unchanged.
+                  </p>
+                  <ExternalMappings trust={trust} name={externalTarget.name} />
+                </>
+              ) : (
+                <ExternalReview
+                  trust={trust}
+                  name={externalTarget.name}
+                  namespace={externalTarget.namespace}
+                />
+              )}
+            </>
+          ) : (
+            <>
+              <WizardProgress current={externalStep === "map" ? 3 : 4} external />
+              <ExternalSetup
+                trust={trust}
+                identity={externalTarget}
+                verify={externalStep === "verify"}
+              />
+            </>
+          )
+        ) : null}
+      </Modal>
+      <ConfirmDialog
+        open={confirmDisable}
+        title="Disable external mTLS?"
+        danger
+        message={
+          <>
+            External certificates for <code>{externalTarget?.name}</code> stop working on the next
+            request. Streams close at their next authorization check. Existing tokens and KMS
+            certificates stay valid.
+          </>
+        }
+        confirmLabel="Disable external mTLS"
+        busy={saving}
+        onConfirm={() => void changeExternalAccess(false)}
+        onCancel={() => setConfirmDisable(false)}
+      />
 
       {/* One-time credentials */}
       <CredentialsModal
@@ -1419,9 +1645,11 @@ export default function IdentitiesPage() {
 
             {(certsTarget.certs ?? []).length === 0 ? (
               <EmptyState icon={<Icon.identity size={20} />} title="No certificates issued">
-                {certsTargetIsAdmin
-                  ? "Run the command above on the KMS host to issue one."
-                  : "Issue one above to let this identity authenticate over mTLS."}
+                {certsTarget.external_mtls
+                  ? "External certificates are managed by the workload CA. Use More actions → External mTLS to review mappings."
+                  : certsTargetIsAdmin
+                    ? "Run the command above on the KMS host to issue one."
+                    : "Issue one above to let this identity authenticate over mTLS."}
               </EmptyState>
             ) : (
               <div className="table-wrap card-table">

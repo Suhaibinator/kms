@@ -1,14 +1,57 @@
 from __future__ import annotations
 
+import asyncio
 from unittest import mock
 
 import grpc
 import pytest
 
-from kms_paramstore import Client, ConfigError, ParamStoreError, tls_from_files
+from kms_paramstore import (
+    AsyncClient,
+    Client,
+    ConfigError,
+    ParamStoreError,
+    mtls_from_files,
+    tls_from_files,
+)
 from tests._fake_server import start_server
 from tests._tls_support import create_test_tls_material
 from tests.conftest import NS
+
+
+@pytest.mark.parametrize("interval", [False, True, 0, -1, float("inf"), float("nan")])
+def test_mtls_renewal_rejects_invalid_intervals(interval):
+    with pytest.raises(ConfigError, match="reload_interval"):
+        mtls_from_files("cert", "key", "ca", reload_interval=interval)
+
+
+def test_mtls_renewal_identity_options():
+    with pytest.raises(ConfigError, match="requires reload_interval"):
+        mtls_from_files("cert", "key", "ca", expected_identity="example")
+    with pytest.raises(ConfigError, match="expected_identity"):
+        mtls_from_files("cert", "key", "ca", reload_interval=1, expected_identity=" ")
+    tls = mtls_from_files("cert", "key", "ca", reload_interval=1)
+    for client in (Client, AsyncClient):
+        with pytest.raises(ConfigError, match="token"):
+            client("example.internal:8443", token="must-never-be-sent", tls=tls)
+
+
+def test_mtls_renewal_refuses_invalid_initial_files_before_connecting(tmp_path):
+    material = create_test_tls_material(tmp_path)
+    files = material.server_cert, material.server_key, material.ca_cert
+    assert isinstance(mtls_from_files(*files), grpc.ChannelCredentials)
+
+    async def exercise():
+        for key in (material.ca_key, tmp_path / "missing"):
+            tls = mtls_from_files(material.server_cert, key, material.ca_cert, reload_interval=1)
+            for client in (Client, AsyncClient):
+                with pytest.raises(ConfigError, match="mTLS"):
+                    client("example.internal:8443", tls=tls)
+
+    with mock.patch("grpc.secure_channel") as sync, mock.patch("grpc.aio.secure_channel") as aio:
+        asyncio.run(exercise())
+    sync.assert_not_called()
+    aio.assert_not_called()
 
 
 def test_transport_security_must_be_explicit():
