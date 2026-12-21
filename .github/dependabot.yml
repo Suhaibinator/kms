@@ -14,6 +14,12 @@ updates:
     schedule:
       interval: "weekly"
     groups:
+      # Biome patch releases can change formatter output. Its own PR keeps a
+      # reformat (see .github/workflows/dependabot-format.yml) from holding up
+      # the other dependencies. Dependabot uses the first group that matches.
+      frontend-biome:
+        patterns:
+          - "@biomejs/*"
       frontend-dependencies:
         patterns:
           - "*"
@@ -23,6 +29,10 @@ updates:
     schedule:
       interval: "weekly"
     groups:
+      # See frontend-biome above.
+      typescript-sdk-biome:
+        patterns:
+          - "@biomejs/*"
       typescript-sdk-dependencies:
         patterns:
           - "*"
