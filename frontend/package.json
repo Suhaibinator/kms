@@ -17,11 +17,11 @@
     "check": "npm run typecheck && npm run lint && npm run format:check && npm run test && npm run build"
   },
   "dependencies": {
-    "@base-ui/react": "^1.9.0",
+    "@base-ui/react": "^1.10.0",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
-    "lucide-react": "^1.93.0",
-    "next": "16.5.2",
+    "lucide-react": "^1.94.0",
+    "next": "16.5.3",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "sonner": "^2.0.8",
@@ -30,7 +30,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.11",
-    "@playwright/test": "1.66.0",
+    "@playwright/test": "1.66.1",
     "@tailwindcss/postcss": "^4.3.5",
     "@testing-library/jest-dom": "8.0.0",
     "@testing-library/react": "16.3.3",
@@ -41,7 +41,7 @@
     "postcss": "^8.5.35",
     "shadcn": "^4.24.1",
     "tailwindcss": "^4.3.3",
-    "typescript": "7.0.2",
+    "typescript": "7.1.2",
     "vitest": "5.1.2"
   }
 }
