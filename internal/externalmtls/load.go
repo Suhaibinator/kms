@@ -36,10 +36,11 @@ var validName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 
 const maxFileSize = 4 << 20
 
-// Load reads the trust file and its PEM bundles. Always install the returned
-// snapshot, even on Err: retaining a prior good copy would silently preserve
-// access for an invalidated profile. An empty path disables external trust.
-// Pass nil for builtin only during offline configuration validation.
+// Load reads the trust file and its PEM bundles. Startup and explicit reloads
+// install the result even on Err to disable invalidated profiles. Automatic
+// reloads must validate the entire candidate before replacing live trust.
+// An empty path disables external trust. Pass nil for builtin only during
+// offline configuration validation.
 func Load(path string, builtin *x509.Certificate) *Snapshot {
 	if path == "" {
 		return &Snapshot{}
@@ -77,6 +78,9 @@ func Load(path string, builtin *x509.Certificate) *Snapshot {
 		if !filepath.IsAbs(bundlePath) {
 			bundlePath = filepath.Join(filepath.Dir(path), bundlePath)
 		}
+		// A missing or temporarily invalid bundle can be repaired in place
+		// without another write to the trust document.
+		s.bundles = append(s.bundles, bundlePath)
 		bundle, err := readFile(bundlePath, remaining)
 		if err != nil {
 			s.status.Anchors[i].Error = "roots_file: " + err.Error()

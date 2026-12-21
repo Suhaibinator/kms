@@ -35,6 +35,7 @@ func (s *externalAdminStub) SetIdentityExternalMTLS(_ context.Context, req *kmsv
 func (s *externalAdminStub) GetExternalMTLSStatus(context.Context, *kmsv1.GetExternalMTLSStatusRequest) (*kmsv1.GetExternalMTLSStatusResponse, error) {
 	return &kmsv1.GetExternalMTLSStatusResponse{
 		Revision: "abc", Error: "one disabled anchor",
+		LastReloadError: "invalid replacement bundle",
 		Anchors: []*kmsv1.ExternalMTLSAnchorStatus{
 			{Name: "bad", Error: "invalid PEM"},
 			{Name: "cluster-prod", Mappings: []*kmsv1.ExternalMTLSMappingStatus{{
@@ -83,7 +84,7 @@ func TestAdminExternalMTLSStatus(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d stderr=%s", code, c.stderr())
 	}
-	for _, want := range []string{"abc", "cluster-prod", "spiffe://example.org/ns/prod/sa/api", "svc", "2025-01-01T00:00:00Z", "2f", "invalid PEM"} {
+	for _, want := range []string{"abc", "cluster-prod", "spiffe://example.org/ns/prod/sa/api", "svc", "2025-01-01T00:00:00Z", "2f", "invalid PEM", "Automatic reload rejected", "invalid replacement bundle"} {
 		if !strings.Contains(c.stdout(), want) {
 			t.Fatalf("missing %q in %s", want, c.stdout())
 		}
@@ -91,6 +92,7 @@ func TestAdminExternalMTLSStatus(t *testing.T) {
 	c, code = runAdminJSON(t, &externalAdminStub{}, append(args, "-o", "json")...)
 	var doc externalMTLSStatusJSON
 	if code != 0 || json.Unmarshal([]byte(c.stdout()), &doc) != nil || len(doc.Anchors) != 2 ||
+		doc.LastReloadError != "invalid replacement bundle" || doc.Error != "one disabled anchor" ||
 		doc.Anchors[0].Error == "" || len(doc.Anchors[1].Mappings) != 1 || doc.Anchors[1].Mappings[0].LastSerial != "2f" {
 		t.Fatalf("JSON status exit=%d stdout=%s stderr=%s", code, c.stdout(), c.stderr())
 	}

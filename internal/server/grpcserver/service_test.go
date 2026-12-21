@@ -323,7 +323,8 @@ func TestAdmin_CreateIdentityTokenOnce(t *testing.T) {
 }
 
 func TestAdminExternalMTLS(t *testing.T) {
-	admin := newTestEnv(t, true).admin()
+	env := newTestEnv(t, true)
+	admin := env.admin()
 	const name = "billing-api"
 	resp, err := admin.CreateIdentity(adminCtx(), &kmsv1.CreateIdentityRequest{
 		Name: name, Kind: domain.IdentityKindClient, AuthMethods: []string{"external-mtls"},
@@ -334,11 +335,14 @@ func TestAdminExternalMTLS(t *testing.T) {
 	if !resp.GetIdentity().GetExternalMtls() || resp.GetToken() != "" || resp.GetCert() != nil {
 		t.Fatal("registration must opt in without issuing credentials")
 	}
+	const diagnostic = "anchor prod: invalid CA bundle"
+	env.svc.SetExternalMTLSReloadError(diagnostic)
 	if _, err := admin.GetExternalMTLSStatus(clientCtx(), &kmsv1.GetExternalMTLSStatusRequest{}); codeOf(err) != codes.PermissionDenied {
 		t.Fatalf("client status: %v", err)
 	}
-	if _, err := admin.GetExternalMTLSStatus(adminCtx(), &kmsv1.GetExternalMTLSStatusRequest{}); err != nil {
-		t.Fatal(err)
+	state, err := admin.GetExternalMTLSStatus(adminCtx(), &kmsv1.GetExternalMTLSStatusRequest{})
+	if err != nil || state.GetLastReloadError() != diagnostic || state.GetError() != "" {
+		t.Fatalf("expected a separate automatic reload error, got %v, %v", state, err)
 	}
 
 	request := &kmsv1.SetIdentityExternalMTLSRequest{Name: name}

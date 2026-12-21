@@ -95,6 +95,31 @@ afterEach(() => {
 });
 
 describe("security posture", () => {
+  it("separates a rejected automatic update from the active trust revision", async () => {
+    const status = vi.mocked(api.externalMTLS).mockResolvedValue({
+      revision: "active123",
+      last_reload_error: "Invalid replacement bundle",
+      anchors: [
+        {
+          name: "cluster-prod",
+          mappings: [{ uri: "spiffe://example.org/ns/billing/sa/api", identity: "worker" }],
+        },
+      ],
+    });
+    render(<PosturePage />);
+    const warning = await screen.findByRole("alert");
+    expect(warning).toHaveTextContent("Automatic reload rejected. Active trust is unchanged.");
+    expect(warning).toHaveTextContent("Invalid replacement bundle");
+    expect(screen.getByText("active123")).toBeVisible();
+    expect(screen.getByRole("link", { name: "worker" })).toBeVisible();
+    expect(screen.queryByText("Disabled")).toBeNull();
+
+    status.mockResolvedValue({ revision: "fixed456", anchors: [] });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByText("fixed456");
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("shows disabled anchors and refreshes each external mapping separately from authentication", async () => {
     const status = vi.mocked(api.externalMTLS).mockResolvedValue({
       revision: "rev1",

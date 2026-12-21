@@ -1209,6 +1209,19 @@ func TestExternalMTLSAdminAPI(t *testing.T) {
 	if anchors, ok := decodeBody(t, w)["anchors"].([]any); !ok || len(anchors) != 0 {
 		t.Fatalf("expected empty anchors array: %s", w.Body.String())
 	}
+	const diagnostic = "anchor prod: invalid CA bundle"
+	e.svc.SetExternalMTLSReloadError(diagnostic)
+	w = e.admin(http.MethodGet, status, nil)
+	mustStatus(t, w, http.StatusOK)
+	if state := decodeBody(t, w); state["last_reload_error"] != diagnostic || state["error"] != "" {
+		t.Fatalf("expected a separate automatic reload error: %s", w.Body.String())
+	}
+	e.svc.SetExternalMTLSReloadError("")
+	w = e.admin(http.MethodGet, status, nil)
+	mustStatus(t, w, http.StatusOK)
+	if _, stale := decodeBody(t, w)["last_reload_error"]; stale {
+		t.Fatalf("stale reload error: %s", w.Body.String())
+	}
 	w = e.admin(http.MethodPost, identities, map[string]any{
 		"name": "billing-api", "kind": "client", "auth_methods": []string{"external-mtls"},
 	})

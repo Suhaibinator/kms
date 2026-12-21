@@ -64,32 +64,12 @@ func TestExternalMTLSWorkloadLifecycle(t *testing.T) {
 	mustPutParam(t, h, "/prod/billing/mode", "verified")
 	mustPutParam(t, h, "/prod/token/mode", "hidden")
 	_, readerToken := h.createClient("reader")
-	ops, err := h.svc.CreateIdentity(ctx, h.admin, core.CreateIdentityInput{Name: "ops", Kind: domain.IdentityKindAdmin})
-	if err != nil {
-		t.Fatal(err)
-	}
-	bundle, err := h.svc.IssueLocalAdminCertificate(ctx, h.admin, "ops", 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	adminCert, err := tls.X509KeyPair([]byte(bundle.CertPEM), []byte(bundle.KeyPEM))
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.closeStore()
-
+	adminCert, root, write := prepareWorkloadServer(t, ctx, h)
 	prod, dev := workloadCA(t, "prod"), workloadCA(t, "dev")
-	write := func(name, data string) {
-		t.Helper()
-		if err := os.WriteFile(filepath.Join(h.dir, name), []byte(data), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
 	write("prod.pem", prod.pem())
 	write("dev.pem", dev.pem())
 	write("trust.yaml", fmt.Sprintf(workloadTrust, "billing-api", ""))
 	process, dial := serveWorkloads(t, h, binary, write)
-	root := networkAuthContext(ctx, ops.Token)
 	admin := kmsv1.NewAdminServiceClient(dial(adminCert))
 	trust := func() *kmsv1.GetExternalMTLSStatusResponse {
 		t.Helper()
@@ -368,7 +348,34 @@ func checkWorkloadStreamDenied[T any](t *testing.T, name string, recv func() (*T
 	}
 }
 
-func serveWorkloads(t *testing.T, h *harness, binary string, write func(string, string)) (*os.Process, func(tls.Certificate) *grpc.ClientConn) {
+// prepareWorkloadServer finishes provisioning, then releases the harness
+// database to the real serve process.
+func prepareWorkloadServer(t *testing.T, ctx context.Context, h *harness) (tls.Certificate, context.Context, func(string, string)) {
+	t.Helper()
+	ops, err := h.svc.CreateIdentity(ctx, h.admin, core.CreateIdentityInput{Name: "ops", Kind: domain.IdentityKindAdmin})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bundle, err := h.svc.IssueLocalAdminCertificate(ctx, h.admin, "ops", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminCert, err := tls.X509KeyPair([]byte(bundle.CertPEM), []byte(bundle.KeyPEM))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.closeStore()
+
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(h.dir, name), []byte(data), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return adminCert, networkAuthContext(ctx, ops.Token), write
+}
+
+func serveWorkloads(t *testing.T, h *harness, binary string, write func(string, string), extraArgs ...string) (*os.Process, func(tls.Certificate) *grpc.ClientConn) {
 	t.Helper()
 	server, pool := newLoopbackServerCertificate(t)
 	key, err := x509.MarshalPKCS8PrivateKey(server.PrivateKey)
@@ -389,6 +396,7 @@ func serveWorkloads(t *testing.T, h *harness, binary string, write func(string, 
 		"--sqlite-path", h.dbPath, "--kek-file", h.keyPath, "--watch-heartbeat-interval", "250ms",
 		"--tls-enabled", "--server-cert-file", "server.crt", "--server-key-file", "server.key",
 		"--external-mtls-file", "trust.yaml", "--audit-enabled=false")
+	cmd.Args = append(cmd.Args, extraArgs...)
 	cmd.Dir, cmd.Env = h.dir, []string{}
 	logs := &syncBuffer{}
 	cmd.Stderr = logs

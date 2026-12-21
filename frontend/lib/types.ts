@@ -356,6 +356,8 @@ export interface ListIdentitiesResponse {
 export interface ExternalMTLSStatus {
   revision: string;
   error?: string;
+  /** A rejected automatic update leaves the displayed revision and anchors active. */
+  last_reload_error?: string;
   anchors: Array<{
     name: string;
     error?: string;

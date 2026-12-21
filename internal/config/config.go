@@ -74,6 +74,9 @@ type SecurityConfig struct {
 	// ExternalMTLSFile names the optional workload trust and identity mapping
 	// file. Its anchors are independent of the transport-only ClientCAFile.
 	ExternalMTLSFile string `yaml:"external_mtls_file"`
+	// ExternalMTLSWatch automatically applies valid changes to the trust file
+	// and CA bundles. With no trust file configured the watcher is dormant.
+	ExternalMTLSWatch bool `yaml:"external_mtls_watch"`
 	// TrustProxyHeaders enables honoring X-Forwarded-For for the HTTP client
 	// IP (rate-limit key + audit source IP). Enable ONLY behind a trusted
 	// reverse proxy; otherwise clients can spoof it. Default false.
@@ -384,12 +387,12 @@ func (c Config) Redacted() string {
 		kek = "set"
 	}
 	return fmt.Sprintf(
-		"grpc_addr=%s http_addr=%s sqlite_path=%s tls=%t mtls=%t external_mtls_configured=%t admin_require_client_cert=%t kek_file=%s frontend=%t audit=%t "+
+		"grpc_addr=%s http_addr=%s sqlite_path=%s tls=%t mtls=%t external_mtls_configured=%t external_mtls_watch=%t admin_require_client_cert=%t kek_file=%s frontend=%t audit=%t "+
 			"audit_retain_duration=%s audit_archive_dir=%s metrics=%t "+
 			"heartbeat=%s retain_duration=%s retain_rows=%d release_retain_duration=%s release_retain_versions=%d release_subscriber_retain_duration=%s "+
 			"verify_defaults_requests_per_hour=%d verify_defaults_burst=%d verify_defaults_mismatch_budget_per_hour=%d log_level=%s",
 		c.Server.GRPCAddr, c.Server.HTTPAddr, c.Storage.SQLitePath,
-		c.Security.TLSEnabled, c.Security.MTLSEnabled, c.Security.ExternalMTLSFile != "", c.Security.AdminRequireClientCert, kek,
+		c.Security.TLSEnabled, c.Security.MTLSEnabled, c.Security.ExternalMTLSFile != "", c.Security.ExternalMTLSWatch, c.Security.AdminRequireClientCert, kek,
 		c.Frontend.Enabled, c.Audit.Enabled,
 		// The archive directory is a path, not a credential: an operator
 		// debugging retention needs to see where rows are being written.

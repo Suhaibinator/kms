@@ -1297,8 +1297,13 @@ rules (a deny still wins).
     }]
   }
   ```
-  Inspect `error` at both levels. A listed mapping alone does not grant
-  access. Operators manage the profiles in the [trust file](external-mtls.md).
+  Inspect `error` at both levels for problems in the active configuration.
+  When `security.external_mtls_watch` is enabled, a rejected automatic
+  update adds a top-level `last_reload_error` string. The displayed
+  `revision`, `error` and `anchors` still describe the configuration in
+  use. KMS omits `last_reload_error` once the problem clears. A listed
+  mapping alone does not grant access. Operators manage the profiles
+  in the [trust file](external-mtls.md).
 - `POST /api/v1/identities/rotate` — `{"name"}` → `{"token": "..."}`
   Mints a new bearer token and invalidates the current one (shown once). For
   token identities. Use `issue-cert` for KMS-issued certificates. The external

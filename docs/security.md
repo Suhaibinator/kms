@@ -442,6 +442,13 @@ certificates never satisfy the admin admission requirement. They produce no
 to block a certificate, or remove the client's opt-in to block every external
 mapping to it.
 
+When [automatic trust updates](operations.md#automatic-external-trust-updates)
+are enabled, KMS keeps the active snapshot until the entire replacement is
+valid and audited. A rejected update also leaves prior grants in force.
+Check the active revision and `last_reload_error` before relying on a
+withdrawal. Disable the identity's external access directly for urgent
+revocation. Startup and explicit `SIGHUP` still disable invalid profiles.
+
 ## Per-namespace authentication methods
 
 Each namespace records which authentication methods admit a caller at all, in

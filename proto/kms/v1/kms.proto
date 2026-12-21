@@ -1397,6 +1397,9 @@ message GetExternalMTLSStatusResponse {
   string revision = 1;
   string error = 2;
   repeated ExternalMTLSAnchorStatus anchors = 3;
+  // A rejected automatic reload leaves the active revision, error and anchors
+  // unchanged. Empty when there is no outstanding automatic reload failure.
+  string last_reload_error = 4;
 }
 
 message ExternalMTLSAnchorStatus {

@@ -274,7 +274,8 @@ func (c *CLI) cmdServe(args []string) int {
 	if err != nil {
 		return c.fail("building listener TLS config: %v", err)
 	}
-	tlsHolder := newServeTLS(ctx, logger, svc, derivedTLS, legacySize, cfg.Security.ExternalMTLSFile)
+	tlsHolder := newServeTLS(ctx, logger, svc, derivedTLS, legacySize, cfg.Security)
+	defer tlsHolder.stopWatching()
 
 	// Register before constructing or starting either listener: a factory may
 	// bind immediately, and a ready listener can receive an operator's reload
@@ -367,6 +368,8 @@ loop:
 			break loop
 		case <-c.reloadSignal:
 			running, _ = c.reloadServe(ctx, r, logger, logLevel, tlsHolder, svc, running, reloadRep)
+		case <-tlsHolder.watcher.Changes():
+			tlsHolder.reloadExternal(ctx, logger, svc, running.Security.ExternalMTLSFile, "watch", reloadRep)
 		case <-c.stopServe:
 			logger.Info("shutdown requested")
 			break loop

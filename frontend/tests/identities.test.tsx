@@ -179,6 +179,8 @@ describe("identity onboarding", () => {
     expect(screen.queryByText("Save credentials")).toBeNull();
     expect(setup.queryByRole("button", { name: /download/i })).toBeNull();
     expect(setup.getByText(/External mTLS enabled/)).toBeVisible();
+    expect(setup.getByText("security.external_mtls_watch")).toBeVisible();
+    expect(setup.getByText("SIGHUP")).toBeVisible();
     expect(mocks.toast.success).not.toHaveBeenCalled();
     const field = setup.getByRole("textbox", { name: "Certificate URI" });
     fireEvent.change(field, { target: { value: "spiffe://example.org/ns/../sa/api" } });
@@ -194,6 +196,7 @@ describe("identity onboarding", () => {
     expect(setup.getByText(/parameter-store whoami/)).toHaveTextContent(
       "-u KMS_TOKEN -u KMS_TOKEN_FILE",
     );
+    expect(setup.getByText(/Enable automatic certificate reload/)).toBeVisible();
     status.mockResolvedValue({
       revision: "rev2",
       anchors: [

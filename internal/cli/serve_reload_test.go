@@ -174,7 +174,9 @@ func tlsHolderFor(t *testing.T, cfg config.Config, svc *core.Service) *serveTLS 
 	if err != nil {
 		t.Fatalf("build listener TLS: %v", err)
 	}
-	return newServeTLS(t.Context(), zap.NewNop(), svc, derived, legacySize, cfg.Security.ExternalMTLSFile)
+	h := newServeTLS(t.Context(), zap.NewNop(), svc, derived, legacySize, cfg.Security)
+	t.Cleanup(h.stopWatching)
+	return h
 }
 
 // reloadTestService is the core.Service a TLS reload needs: the built-in CA to
@@ -451,8 +453,7 @@ func TestReloadServeExternalTrust(t *testing.T) {
 	// A large combined CertificateRequest must not disrupt built-in clients.
 	cfg := holder.Current().Clone()
 	cfg.ClientCAs = builtin.Clone()
-	logger, _ := observedLogger()
-	if snap := prepareExternal(t.Context(), logger, svc, cfg, 60*1024, trust); snap.Err() == nil || !cfg.ClientCAs.Equal(builtin) {
+	if snap, pool := loadExternalTrust(trust, nil, cfg.ClientCAs, 60*1024); snap.Err() == nil || !pool.Equal(builtin) {
 		t.Fatal("over-budget trust must be disabled without publishing its roots")
 	}
 	env.rewrite(t, body)

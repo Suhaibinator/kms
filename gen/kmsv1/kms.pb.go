@@ -10762,12 +10762,15 @@ func (*GetExternalMTLSStatusRequest) Descriptor() ([]byte, []int) {
 }
 
 type GetExternalMTLSStatusResponse struct {
-	state         protoimpl.MessageState      `protogen:"open.v1"`
-	Revision      string                      `protobuf:"bytes,1,opt,name=revision,proto3" json:"revision,omitempty"`
-	Error         string                      `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
-	Anchors       []*ExternalMTLSAnchorStatus `protobuf:"bytes,3,rep,name=anchors,proto3" json:"anchors,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state    protoimpl.MessageState      `protogen:"open.v1"`
+	Revision string                      `protobuf:"bytes,1,opt,name=revision,proto3" json:"revision,omitempty"`
+	Error    string                      `protobuf:"bytes,2,opt,name=error,proto3" json:"error,omitempty"`
+	Anchors  []*ExternalMTLSAnchorStatus `protobuf:"bytes,3,rep,name=anchors,proto3" json:"anchors,omitempty"`
+	// A rejected automatic reload leaves the active revision, error and anchors
+	// unchanged. Empty when there is no outstanding automatic reload failure.
+	LastReloadError string `protobuf:"bytes,4,opt,name=last_reload_error,json=lastReloadError,proto3" json:"last_reload_error,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *GetExternalMTLSStatusResponse) Reset() {
@@ -10819,6 +10822,13 @@ func (x *GetExternalMTLSStatusResponse) GetAnchors() []*ExternalMTLSAnchorStatus
 		return x.Anchors
 	}
 	return nil
+}
+
+func (x *GetExternalMTLSStatusResponse) GetLastReloadError() string {
+	if x != nil {
+		return x.LastReloadError
+	}
+	return ""
 }
 
 type ExternalMTLSAnchorStatus struct {
@@ -11949,11 +11959,12 @@ const file_kms_v1_kms_proto_rawDesc = "" +
 	"\n" +
 	"activation\x18\r \x01(\v2&.kms.v1.ApplicationMigrationActivationR\n" +
 	"activation\"\x1e\n" +
-	"\x1cGetExternalMTLSStatusRequest\"\x8d\x01\n" +
+	"\x1cGetExternalMTLSStatusRequest\"\xb9\x01\n" +
 	"\x1dGetExternalMTLSStatusResponse\x12\x1a\n" +
 	"\brevision\x18\x01 \x01(\tR\brevision\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12:\n" +
-	"\aanchors\x18\x03 \x03(\v2 .kms.v1.ExternalMTLSAnchorStatusR\aanchors\"\x83\x01\n" +
+	"\aanchors\x18\x03 \x03(\v2 .kms.v1.ExternalMTLSAnchorStatusR\aanchors\x12*\n" +
+	"\x11last_reload_error\x18\x04 \x01(\tR\x0flastReloadError\"\x83\x01\n" +
 	"\x18ExternalMTLSAnchorStatus\x12\x12\n" +
 	"\x04name\x18\x01 \x01(\tR\x04name\x12\x14\n" +
 	"\x05error\x18\x02 \x01(\tR\x05error\x12=\n" +

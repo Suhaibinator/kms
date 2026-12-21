@@ -201,6 +201,12 @@ var Settings = []Setting{
 		field: stringField(func(c *Config) *string { return &c.Security.ExternalMTLSFile }),
 	},
 	{
+		Key:   "security.external_mtls_watch",
+		Env:   "KMS_EXTERNAL_MTLS_WATCH",
+		Help:  "automatically reload the external mTLS trust file and CA bundles, retaining active trust on invalid updates",
+		field: boolField(func(c *Config) *bool { return &c.Security.ExternalMTLSWatch }),
+	},
+	{
 		Key:   "security.trust_proxy_headers",
 		Env:   "KMS_TRUST_PROXY_HEADERS",
 		Help:  "honor X-Forwarded-For for the HTTP client IP (only behind a trusted reverse proxy)",

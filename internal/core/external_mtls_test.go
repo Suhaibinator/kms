@@ -297,7 +297,7 @@ func TestExternalMandatoryAudit(t *testing.T) {
 	if ev.ActorIdentity != "" || ev.ActorType != "unknown" || ev.RequestID == "" {
 		t.Fatalf("TLS failure: %+v", ev)
 	}
-	if err := s.AuditExternalMTLSReload(ctx, in.External.Status()); err != nil {
+	if err := s.AuditExternalMTLSReload(ctx, in.External.Status(), "sighup"); err != nil {
 		t.Fatal(err)
 	}
 	assertMetadata(t, requireLastAudit(t, store, "external_mtls.reload", "allow"), in.External.Status().Revision)
@@ -310,7 +310,7 @@ func TestExternalMandatoryAudit(t *testing.T) {
 			t.Fatal("failed audit published an identity")
 		}
 	}
-	if err := s.AuditExternalMTLSReload(ctx, in.External.Status()); !errors.Is(err, domain.ErrFailedPrecondition) {
+	if err := s.AuditExternalMTLSReload(ctx, in.External.Status(), "sighup"); !errors.Is(err, domain.ErrFailedPrecondition) {
 		t.Fatalf("unaudited reload: %v", err)
 	}
 	expectCount(t, m, "audit_write_failed", 3)

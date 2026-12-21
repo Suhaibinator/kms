@@ -129,6 +129,7 @@ security:
   server_key_file: "/etc/parameter-store/tls/server.key"
   client_ca_file: ""
   external_mtls_file: ""
+  external_mtls_watch: false
   trust_proxy_headers: false
   # Admins must present a built-in-CA client certificate *and* their bearer
   # token. Default true; relaxed at startup with a warning while tls_enabled
@@ -177,6 +178,7 @@ log:
 | `KMS_SERVER_KEY_FILE` | `--server-key-file` | `security.server_key_file` |
 | `KMS_CLIENT_CA_FILE` | `--client-ca-file` | `security.client_ca_file` — the CA the **server** verifies client certificates against, not a client's `--ca` trust bundle |
 | `KMS_EXTERNAL_MTLS_FILE` | `--external-mtls-file` | `security.external_mtls_file` — path to [external CA profiles, mappings and denials](external-mtls.md), empty by default. Requires TLS. |
+| `KMS_EXTERNAL_MTLS_WATCH` | `--external-mtls-watch` | `security.external_mtls_watch` enables [automatic trust updates](#automatic-external-trust-updates) for the configured trust file and bundles. Defaults to false. |
 | `KMS_TRUST_PROXY_HEADERS` | `--trust-proxy-headers` | `security.trust_proxy_headers` (parsed with `strconv.ParseBool`) — honor `X-Forwarded-For` for the rate-limit key and audit source IP, and `X-Forwarded-Host` for the same-origin check; enable only behind a trusted reverse proxy (see [TLS and mTLS](#tls-and-mtls)) |
 | `KMS_ADMIN_REQUIRE_CLIENT_CERT` | `--admin-require-client-cert` | `security.admin_require_client_cert` (parsed with `strconv.ParseBool`) — **default `true`**; admins must present a built-in-CA client certificate in addition to their bearer token; relaxed with a warning while `tls_enabled` is false (see [Admin credentials and browser setup](#admin-credentials-and-browser-setup)) |
 | `KMS_FRONTEND_ENABLED` | `--frontend-enabled` | `frontend.enabled` |
@@ -699,7 +701,7 @@ track:
 | `admin identity revoke-cert`, `admin-cert revoke` | `{name, serial, revoked}` |
 | `admin identity list` | items of `{name, kind, namespace, has_token, cert_count, disabled, external_mtls}`. The three boolean fields are always present. |
 | `admin identity external-mtls` | `{name, external_mtls}` |
-| `admin external-mtls status` | `{revision, error, anchors}`. Each anchor has `{name, error, mappings}`. Each mapping has `{uri, identity, last_success, last_serial}`. Errors and serials are optional. `last_success` is an RFC 3339 time or `null`. |
+| `admin external-mtls status` | `{revision, error, anchors, last_reload_error}`. Each anchor has `{name, error, mappings}`. Each mapping has `{uri, identity, last_success, last_serial}`. Errors and serials are optional. `last_reload_error` describes a rejected automatic update. All other fields describe active trust. `last_success` is an RFC 3339 time or `null`. |
 | `admin-cert list` | items of `{serial, fingerprint, state, expires_at, issued_at}` — `state` is `valid`, `revoked`, or `expired` |
 | `admin policy create` | `{name, subject, allow, deny}` |
 | `admin policy list` | items of that same object |
@@ -1851,6 +1853,7 @@ kill -HUP "$(pidof parameter-store)"        # or send it directly
 | `security.server_cert_file`, `security.server_key_file` | The keypair is re-read from disk and served to the next handshake, on both listeners. |
 | `security.client_ca_file` | The client-CA trust pool is rebuilt and governs the next handshake. |
 | `security.external_mtls_file` | Re-read all external profiles and CA bundles. Mapping changes apply at the next handshake. Revocation and trust withdrawal apply at the next request or stream check. |
+| `security.external_mtls_watch` | Start or stop watching the configured trust document and referenced CA bundles. |
 
 The certificate, key and CA **contents** are re-read on every reload while TLS
 is on, whether or not the paths changed — operators rotate the files far more
@@ -1893,11 +1896,37 @@ Changes to that file, including urgent denials, take effect. A new file
 path in the rejected configuration has no effect. The error log includes
 `external_mtls_revision` and `external_mtls_degraded` for this separate reload.
 
-An invalid profile disables its external access. Duplicate names disable
+At startup and on `SIGHUP`, an invalid profile disables its external access. Duplicate names disable
 all entries with that name. A document that cannot be read or parsed
 disables all external access. Inspect `admin external-mtls status`, repair
 the file and reload.
 See [external trust changes](external-mtls.md#change-or-revoke-access).
+
+### Automatic external trust updates
+
+Set `security.external_mtls_watch: true` and configure
+`security.external_mtls_file` to have `serve` watch the directories of that
+file and each `roots_file`. This follows atomic renames and Kubernetes
+`..data` symlink swaps. A 250 ms delay groups related events and a
+60-second check catches missed notifications. Unchanged content does
+not generate a new reload event. Use `SIGHUP` for the main configuration,
+serving keypair or `client_ca_file`.
+
+KMS reads the whole set again, validates every profile and the combined
+CA name budget, then requires a durable `external_mtls.reload` audit record
+before switching both listeners. A failed automatic update leaves all active
+rules in place. **This can delay revocations.** For urgent removal, disable
+the client's external access and verify the result. See the
+[workload runbook](external-mtls.md#change-or-revoke-access).
+
+On rejection, look for `last_reload_error` in `admin external-mtls status`
+or the console warning, the server error log, and an increase in
+`kms_reloads_total{result="rejected"}`. Validation errors appear in the
+audit event with `trigger=watch`. If audit storage fails, KMS retries the
+update even if the files do not change. Correct the files or restore the
+previous version and verify that the warning clears and the expected
+revision is active. Restarting or sending `SIGHUP` applies the startup
+validation behavior described above.
 
 ### Precedence on reload is the startup precedence
 
@@ -2002,6 +2031,7 @@ security:
   server_key_file: "/etc/parameter-store/tls/server.key"
   client_ca_file: ""   # set only for an additional operator client CA
   external_mtls_file: ""  # path to workload CA profiles and rules
+  external_mtls_watch: false
   trust_proxy_headers: false
   admin_require_client_cert: true
 ```

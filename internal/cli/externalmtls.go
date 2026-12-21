@@ -47,9 +47,10 @@ func (c *CLI) cmdIdentityExternalMTLS(args []string) int {
 }
 
 type externalMTLSStatusJSON struct {
-	Revision string                   `json:"revision"`
-	Error    string                   `json:"error,omitempty"`
-	Anchors  []externalMTLSAnchorJSON `json:"anchors"`
+	Revision        string                   `json:"revision"`
+	Error           string                   `json:"error,omitempty"`
+	LastReloadError string                   `json:"last_reload_error,omitempty"`
+	Anchors         []externalMTLSAnchorJSON `json:"anchors"`
 }
 
 type externalMTLSAnchorJSON struct {
@@ -76,7 +77,7 @@ func (c *CLI) cmdExternalMTLSStatus(args []string) int {
 	fs := c.newFlags("external-mtls status")
 	cf := addConnFlags(c, fs)
 	c.setUsage(fs, "admin external-mtls status [flags]",
-		"Show the active revision, trust anchors, mappings and last observed successful authentication on this server.", false)
+		"Show active external mTLS trust, automatic reload errors and the last successful authentication for each mapping.", false)
 	if !c.parseFlags(fs, args[1:]) || !c.rejectPositionals() {
 		return exitUsage
 	}
@@ -92,7 +93,9 @@ func (c *CLI) cmdExternalMTLSStatus(args []string) int {
 		return c.failErr("external-mtls status", err)
 	}
 
-	doc := externalMTLSStatusJSON{Revision: resp.GetRevision(), Error: resp.GetError()}
+	doc := externalMTLSStatusJSON{
+		Revision: resp.GetRevision(), Error: resp.GetError(), LastReloadError: resp.GetLastReloadError(),
+	}
 	for _, anchor := range resp.GetAnchors() {
 		a := externalMTLSAnchorJSON{Name: anchor.GetName(), Error: anchor.GetError()}
 		for _, m := range anchor.GetMappings() {
@@ -108,6 +111,9 @@ func (c *CLI) cmdExternalMTLSStatus(args []string) int {
 	}
 	if doc.Revision != "" {
 		_, _ = fmt.Fprintf(c.Stdout, "Revision: %s\n", doc.Revision)
+	}
+	if doc.LastReloadError != "" {
+		_, _ = fmt.Fprintf(c.Stdout, "Automatic reload rejected (%q). Active trust is unchanged.\n", doc.LastReloadError)
 	}
 	if doc.Error != "" {
 		_, _ = fmt.Fprintf(c.Stdout, "External mTLS configuration error: %q\n", doc.Error)

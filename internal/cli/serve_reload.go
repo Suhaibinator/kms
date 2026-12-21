@@ -48,6 +48,7 @@ var reloadableKeys = []string{
 	"security.server_key_file",
 	"security.client_ca_file",
 	"security.external_mtls_file",
+	"security.external_mtls_watch",
 }
 
 // reloadReporter is the metrics hook for reload outcomes; a nil reporter is
@@ -67,7 +68,7 @@ func (c *CLI) reloadServe(ctx context.Context, r *settingsResolver, logger *zap.
 	next, err := c.prepareReload(ctx, r, logger, level, holder, svc, running)
 	if err != nil {
 		if holder != nil && holder.base != nil && running.Security.ExternalMTLSFile != "" {
-			status := holder.reloadExternal(ctx, logger, svc, running.Security.ExternalMTLSFile).Status()
+			status := holder.reloadExternal(ctx, logger, svc, running.Security.ExternalMTLSFile, "sighup", nil).Status()
 			logger.Error(externalReloadOnlyMsg, zap.Error(err),
 				zap.String("external_mtls_revision", status.Revision),
 				zap.Bool("external_mtls_degraded", status.Error != ""))
@@ -121,8 +122,9 @@ func (c *CLI) prepareReload(ctx context.Context, r *settingsResolver, logger *za
 		// reloads and publish a single listener generation.
 		current := holder.Current()
 		holder.base, holder.legacySize = derived, legacySize
+		holder.configureWatch(logger, cfg.Security)
 		if cfg.Security.ExternalMTLSFile != "" || running.Security.ExternalMTLSFile != "" {
-			holder.reloadExternal(ctx, logger, svc, cfg.Security.ExternalMTLSFile)
+			holder.reloadExternal(ctx, logger, svc, cfg.Security.ExternalMTLSFile, "sighup", nil)
 		} else {
 			holder.SwapExternal(derived, nil, svc)
 		}
@@ -144,6 +146,7 @@ func (c *CLI) prepareReload(ctx context.Context, r *settingsResolver, logger *za
 		next.Security.ServerKeyFile = cfg.Security.ServerKeyFile
 		next.Security.ClientCAFile = cfg.Security.ClientCAFile
 		next.Security.ExternalMTLSFile = cfg.Security.ExternalMTLSFile
+		next.Security.ExternalMTLSWatch = cfg.Security.ExternalMTLSWatch
 	} else {
 		applied = reloadableKeys[:1]
 	}

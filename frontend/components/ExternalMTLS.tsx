@@ -79,6 +79,12 @@ export function ExternalMappings({ trust, name }: { trust: Trust; name?: string 
           />
         ) : null}
       </div>
+      {status?.last_reload_error ? (
+        <div className="warn-panel" role="alert">
+          <strong>Automatic reload rejected.</strong> Active trust is unchanged.{" "}
+          {status.last_reload_error}
+        </div>
+      ) : null}
       {status?.error && (name || !anchors.some((anchor) => anchor.error)) ? (
         <div className="danger-panel" role="alert">
           {status.error}
@@ -240,12 +246,12 @@ export function ExternalSetup({
           </p>
           <p className="faint">
             Reconnect the workload after changing a mapping or lifting a denial, even if the
-            previous login failed. After renewal, reload both files and reconnect or restart the pod
-            before expiry.
+            previous login failed. Enable automatic certificate reload in the workload SDK to pick
+            up renewals. Otherwise, reload the certificate and key and reconnect before expiry.
           </p>
         </div>
       ) : (
-        <div className="mt-4">
+        <div className="mt-4 min-w-0 [overflow-wrap:anywhere]">
           {anchors.length ? (
             <>
               <Field label="Workload CA">
@@ -290,11 +296,16 @@ export function ExternalSetup({
             </p>
           ) : null}
           <p className="faint mt-3 text-sm">
-            The console only previews changes. Ask the deployment administrator to update the trust
-            file, run <code>parameter-store config validate</code> with the server settings and
-            reload with <code>SIGHUP</code>. Only the server checks for conflicts with the built-in
-            CA and verifies that all CA names fit in the TLS handshake. Refresh mappings to confirm
-            the new revision and check for errors.
+            Ask the deployment administrator to validate the changes with{" "}
+            <code>parameter-store config validate</code> before publishing the trust file. With{" "}
+            <code>security.external_mtls_watch</code> enabled, KMS automatically applies valid
+            updates and keeps the previous trust if an update fails. Otherwise, reload with{" "}
+            <code>SIGHUP</code>. A manual reload disables invalid profiles.
+          </p>
+          <p className="faint mt-2 text-sm">
+            Only the server checks for conflicts with the built-in CA and verifies that all CA names
+            fit in the TLS handshake. Refresh mappings to confirm the new revision and check for
+            errors.
           </p>
         </div>
       )}

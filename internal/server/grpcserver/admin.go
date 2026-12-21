@@ -352,7 +352,9 @@ func (h *adminServer) GetExternalMTLSStatus(ctx context.Context, _ *kmsv1.GetExt
 	if err != nil {
 		return nil, h.s.mapErr(ctx, err)
 	}
-	out := &kmsv1.GetExternalMTLSStatusResponse{Revision: status.Revision, Error: status.Error}
+	out := &kmsv1.GetExternalMTLSStatusResponse{
+		Revision: status.Revision, Error: status.Error, LastReloadError: status.LastReloadError,
+	}
 	for _, anchor := range status.Anchors {
 		a := &kmsv1.ExternalMTLSAnchorStatus{Name: anchor.Name, Error: anchor.Error}
 		for _, mapping := range anchor.Mappings {

@@ -239,6 +239,17 @@ func TestResolvePrecedence(t *testing.T) {
 			wantFlag:    "/flag.yaml",
 		},
 		{
+			name:        "external mTLS watch",
+			key:         "security.external_mtls_watch",
+			file:        "security:\n  external_mtls_watch: true\n",
+			wantDefault: "false",
+			wantFile:    "true",
+			env:         "false",
+			wantEnv:     "false",
+			flagArgs:    []string{"--external-mtls-watch"},
+			wantFlag:    "true",
+		},
+		{
 			name:        "int",
 			key:         "server.verify_defaults.burst",
 			file:        "server:\n  verify_defaults:\n    burst: 11\n",

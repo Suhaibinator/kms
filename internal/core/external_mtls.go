@@ -27,11 +27,12 @@ type ExternalBinding struct {
 // The handshake snapshot chooses the identity. The live snapshot only narrows
 // access (for example when an operator adds a denial or removes a CA).
 type externalTrust struct {
-	mu            sync.RWMutex
-	snapshot      *externalmtls.Snapshot
-	last          map[externalMapping]externalSuccess
-	refusalsByIP  *ratelimit.Limiter
-	refusalsTotal *ratelimit.Limiter
+	mu              sync.RWMutex
+	snapshot        *externalmtls.Snapshot
+	lastReloadError string
+	last            map[externalMapping]externalSuccess
+	refusalsByIP    *ratelimit.Limiter
+	refusalsTotal   *ratelimit.Limiter
 }
 
 type externalMapping struct{ anchor, uri, identity string }
@@ -57,7 +58,16 @@ func (s *Service) SetExternalMTLS(snapshot *externalmtls.Snapshot) {
 		}
 	}
 	s.external.snapshot = snapshot
+	s.external.lastReloadError = ""
 	s.external.last = last
+}
+
+// SetExternalMTLSReloadError records a safe diagnostic for administrators
+// without changing the active TLS configuration or its login observations.
+func (s *Service) SetExternalMTLSReloadError(diagnostic string) {
+	s.external.mu.Lock()
+	defer s.external.mu.Unlock()
+	s.external.lastReloadError = diagnostic
 }
 
 // ExternalMTLS returns the immutable current trust policy to the listeners.
@@ -85,6 +95,7 @@ func (s *Service) ExternalMTLSStatus(ctx context.Context, pr Principal) (externa
 	s.external.mu.RLock()
 	defer s.external.mu.RUnlock()
 	out := s.external.snapshot.Status()
+	out.LastReloadError = s.external.lastReloadError
 	for _, a := range out.Anchors {
 		for i, m := range a.Mappings {
 			last := s.external.last[externalMapping{a.Name, m.URI, m.Identity}]
@@ -97,7 +108,7 @@ func (s *Service) ExternalMTLSStatus(ctx context.Context, pr Principal) (externa
 
 // AuditExternalMTLSReload records the system operation without claiming a
 // human actor for SIGHUP. The deployment history identifies the file editor.
-func (s *Service) AuditExternalMTLSReload(ctx context.Context, status externalmtls.Status) error {
+func (s *Service) AuditExternalMTLSReload(ctx context.Context, status externalmtls.Status, trigger string) error {
 	decision := "allow"
 	var disabled []string
 	for _, a := range status.Anchors {
@@ -108,12 +119,18 @@ func (s *Service) AuditExternalMTLSReload(ctx context.Context, status externalmt
 	if status.Error != "" || len(disabled) > 0 {
 		decision = "error"
 	}
+	// A rejected automatic update leaves every active profile untouched.
+	retain := trigger == "watch" && decision == "error"
+	if retain {
+		disabled = nil
+	}
 	return s.auditRequiredStrict(ctx, domain.AuditEvent{
 		EventType: "external_mtls.reload", ActorType: "system", Decision: decision,
 		Metadata: encodeMeta(map[string]string{
-			"source": "file", "previous_revision": s.ExternalMTLS().Status().Revision,
-			"revision": status.Revision, "anchors": strconv.Itoa(len(status.Anchors)),
-			"disabled_anchors": strings.Join(disabled, ","),
+			"source": "file", "trigger": trigger, "error": status.Error,
+			"previous_revision": s.ExternalMTLS().Status().Revision,
+			"revision":          status.Revision, "anchors": strconv.Itoa(len(status.Anchors)),
+			"disabled_anchors": strings.Join(disabled, ","), "retained_previous": strconv.FormatBool(retain),
 		}),
 	})
 }
