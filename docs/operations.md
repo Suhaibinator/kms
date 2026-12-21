@@ -1502,6 +1502,10 @@ entries:
     version: 3
 ```
 
+Supply one document per release definition or schema file. Use non-negative
+integers for `schema_version` and entry `version`. The CLI rejects fractional
+version numbers.
+
 Every parameter and secret entry must refer to the release's own namespace.
 Relative keys are recommended; an absolute key is accepted only when its
 `env/app` exactly matches the release namespace. Specify `version` or `label`,
@@ -1530,8 +1534,11 @@ parameter-store release diff prod/gradethis runtime 1 2 --schema-version 1 \
   --endpoint localhost:8443 --token "$ADMIN_TOKEN" --insecure
 ```
 
-Activate with compare-and-swap to avoid overwriting an activation you did not
-observe. `0` means “expect no active release”:
+By default, `release activate` uses the active version shown in the preview
+as its compare-and-swap guard, including when you pass `--yes`. If the active
+version changes before confirmation, review the new diff before retrying.
+Set `--expected-current-version` to override that guard with a specific
+version. Use `0` to require that no release is active.
 
 ```bash
 parameter-store release activate prod/gradethis runtime 1 --schema-version 1 \
