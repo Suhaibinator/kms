@@ -218,8 +218,7 @@ export function toUnified(lines: DiffLine[]): UnifiedRow[] {
 
 /** A row of the folded view: either a real row or a placeholder for hidden unchanged rows. */
 export type FoldedRow<T = DiffRow> =
-  | { kind: "row"; row: T }
-  | { kind: "fold"; count: number; at: number };
+  { kind: "row"; row: T } | { kind: "fold"; count: number; at: number };
 
 /**
  * Hides long unchanged stretches, keeping `context` rows on either side of a

@@ -12,8 +12,7 @@ import { validateBindingKey } from "@/lib/validation";
 import { BINDING_ACTION_LABELS, type BindingActionKind } from "./binding-actions";
 
 export type BindingAction =
-  | { kind: BindingActionKind; version: number }
-  | { kind: "purge-unbound" };
+  { kind: BindingActionKind; version: number } | { kind: "purge-unbound" };
 
 export function BindingActionModal({
   action,

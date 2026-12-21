@@ -130,13 +130,7 @@ export interface BuildRowsOptions {
 
 export type GroupMode = "kind" | "prefix";
 export type DiffGroupTone =
-  | "attention"
-  | "secret"
-  | "changed"
-  | "added"
-  | "removed"
-  | "unchanged"
-  | "prefix";
+  "attention" | "secret" | "changed" | "added" | "removed" | "unchanged" | "prefix";
 
 export interface DiffGroup {
   id: string;
