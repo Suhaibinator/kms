@@ -39,8 +39,12 @@ client CA shown by `admin ca show`. A namespace-bound identity discovers its
 home namespace through `WhoAmI`; `Config.Namespace` remains available when an
 explicit namespace is preferable.
 
-Transport security must be explicit: without `TLS`, `NewClient` fails instead
-of silently sending credentials and secret plaintext over cleartext. A local
+For a rotating workload certificate, opt into
+[`Config.ReloadingMTLS`](../../../docs/sdk-go.md#automatic-certificate-renewal).
+It verifies new credentials, moves traffic and resumes watches on the same
+client. The `MTLSFromFiles` and `MTLSConfig` helpers read files once.
+
+Transport security must be explicit. A local
 development server can be reached with `Insecure: true`; do not use that option
 across an untrusted network. Low-level callers may instead provide explicit
 transport credentials through `DialOptions`.

@@ -321,6 +321,7 @@ func (m *subManager) run() {
 			}
 		}()
 
+		renewed := m.client.renewalSignal()
 		err := m.runStream(streamCtx)
 		cancel()
 		// Retire the old listener before another stream can need restartCh.
@@ -329,6 +330,9 @@ func (m *subManager) run() {
 		select {
 		case <-m.client.rootCtx.Done():
 			return
+		case <-renewed:
+			attempt = 0
+			continue
 		default:
 		}
 
@@ -346,6 +350,9 @@ func (m *subManager) run() {
 			t.Stop()
 			return
 		case <-m.restartCh:
+			t.Stop()
+			attempt = 0
+		case <-renewed:
 			t.Stop()
 			attempt = 0
 		case <-t.C:

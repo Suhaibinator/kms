@@ -18,7 +18,6 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/peer"
 
@@ -110,43 +109,34 @@ func TestRenewal(t *testing.T) {
 		}
 	}
 	write(w.ca, rootPEM)
-	cert, key := issue(3, "api")
+	cert, key := issue(3, "other")
 	write(w.cert, cert)
 	write(w.key, key)
-	ctx := t.Context()
-	if err := w.refresh(ctx); err != nil {
+	if client, err := w.connect(time.Minute); err == nil {
+		_ = client.Close()
+		t.Fatal("unexpected initial identity accepted")
+	}
+	cert, key = issue(4, "api")
+	write(w.cert, cert)
+	write(w.key, key)
+	client, err := w.connect(20 * time.Millisecond)
+	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = w.conn.Close() }()
-	old := w.conn
-	if got := observer.serial.Load(); got != 3 {
-		t.Fatalf("initial serial = %d, want 3", got)
+	defer func() { _ = client.Close() }()
+	if got := observer.serial.Load(); got != 4 {
+		t.Fatalf("initial serial = %d, want 4", got)
 	}
-	if err := w.refresh(ctx); err != nil || w.conn != old {
-		t.Fatalf("unchanged credentials should reuse the connection: %v", err)
-	}
-	cert, key = issue(4, "other")
-	write(w.cert, cert)
-	if err := w.refresh(ctx); err == nil || w.conn != old {
-		t.Fatal("partial update replaced the active connection")
-	}
-	write(w.key, key)
-	if err := w.refresh(ctx); err == nil || w.conn != old || old.GetState() != connectivity.Ready {
-		t.Fatal("unexpected identity should leave the previous connection available")
-	}
+
+	// The application makes no calls to trigger renewal.
 	cert, key = issue(5, "api")
 	write(w.cert, cert)
 	write(w.key, key)
-	if err := w.refresh(ctx); err != nil || w.conn == old || old.GetState() != connectivity.Shutdown {
-		t.Fatalf("renewal failed to replace and retire the previous connection: %v", err)
-	}
-	if got := observer.serial.Load(); got != 5 {
-		t.Fatalf("renewed serial = %d, want 5", got)
-	}
-	// Simulate a renewal failure that lasts until the old credential expires.
-	write(w.key, nil)
-	w.expires = time.Now().Add(-time.Second)
-	if err := w.run(ctx, time.Second); err == nil || w.conn.GetState() != connectivity.Shutdown {
-		t.Fatal("failed renewal at expiry should close the connection and exit")
+	deadline := time.Now().Add(5 * time.Second)
+	for observer.serial.Load() != 5 {
+		if time.Now().After(deadline) {
+			t.Fatalf("renewed serial = %d, want 5", observer.serial.Load())
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

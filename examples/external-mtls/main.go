@@ -1,25 +1,15 @@
-// Command external-mtls follows a mounted client certificate through renewal.
-// One goroutine owns the channel, including any work done with it.
+// Command external-mtls keeps one watch across workload certificate renewals.
 package main
 
 import (
-	"bytes"
 	"context"
-	"crypto/tls"
-	"crypto/x509"
-	"errors"
 	"flag"
 	"log"
 	"os"
 	"os/signal"
-	"slices"
 	"syscall"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials"
-
-	kmsv1 "github.com/Suhaibinator/kms/gen/kmsv1"
 	"github.com/Suhaibinator/kms/sdk/go/kmsclient"
 )
 
@@ -43,81 +33,39 @@ func main() {
 	}
 }
 
+func (w workload) run(ctx context.Context, interval time.Duration) error {
+	client, err := w.connect(interval)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = client.Close() }()
+
+	// Register once. The SDK resumes this subscription on each verified
+	// replacement connection. Keep values and resource names out of logs.
+	unsubscribe, err := client.Watch(ctx, func(event kmsclient.Event) {
+		log.Printf("change at revision %d", event.Revision)
+	})
+	if err != nil {
+		return err
+	}
+	defer unsubscribe()
+	log.Printf("watching as %q", w.identity)
+	<-ctx.Done()
+	return nil
+}
+
 type workload struct {
 	endpoint, identity string
 	ca, cert, key      string
-	conn               *grpc.ClientConn
-	config             *tls.Config
-	expires            time.Time
 }
 
-func (w *workload) run(ctx context.Context, interval time.Duration) error {
-	defer func() {
-		if w.conn != nil {
-			_ = w.conn.Close()
-		}
-	}()
-	for {
-		if err := w.refresh(ctx); err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if w.conn == nil || !time.Now().Before(w.expires) {
-				return err
-			}
-			log.Printf("renewal failed, retrying before %s: %v", w.expires, err)
-		}
-		// In an application, issue RPCs on w.conn here. Recreate any watches
-		// on the replacement channel. The old channel retains its old key.
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-time.After(min(interval, time.Until(w.expires))):
-		}
-	}
-}
-
-func (w *workload) refresh(ctx context.Context) error {
-	// Read the paths again, including after a projected volume symlink swap.
-	// MTLSConfig rejects a new certificate paired with the previous key.
-	cfg, err := kmsclient.MTLSConfig(w.cert, w.key, w.ca)
-	if err != nil {
-		return err
-	}
-	chain := cfg.Certificates[0].Certificate
-	leaf, err := x509.ParseCertificate(chain[0])
-	if err != nil {
-		return err
-	}
-	if !time.Now().Before(leaf.NotAfter) {
-		return errors.New("mounted client certificate expired")
-	}
-	if w.config != nil && cfg.RootCAs.Equal(w.config.RootCAs) &&
-		slices.EqualFunc(chain, w.config.Certificates[0].Certificate, bytes.Equal) {
-		return nil
-	}
-
-	// NewClient is lazy. Validate the candidate on the exact channel we
-	// intend to use, before retiring the previous channel.
-	next, err := grpc.NewClient(w.endpoint, grpc.WithTransportCredentials(credentials.NewTLS(cfg)))
-	if err != nil {
-		return err
-	}
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	me, err := kmsv1.NewAdminServiceClient(next).WhoAmI(ctx, &kmsv1.WhoAmIRequest{})
-	if err == nil && (me.GetName() != w.identity || me.GetKind() != "client" || me.GetAuthMethod() != "mtls") {
-		err = errors.New("KMS did not confirm the expected mTLS workload identity")
-	}
-	if err != nil {
-		_ = next.Close()
-		return err
-	}
-	old := w.conn
-	w.conn, w.config, w.expires = next, cfg, leaf.NotAfter
-	if old != nil {
-		_ = old.Close()
-	}
-	log.Printf("connected as %q, client serial %x, expires %s", w.identity, leaf.SerialNumber, w.expires.UTC())
-	return nil
+func (w workload) connect(interval time.Duration) (*kmsclient.Client, error) {
+	return kmsclient.NewClient(kmsclient.Config{
+		Endpoint: w.endpoint,
+		ReloadingMTLS: &kmsclient.ReloadingMTLSConfig{
+			CertFile: w.cert, KeyFile: w.key, CAFile: w.ca,
+			ExpectedIdentity: w.identity,
+			PollInterval:     interval,
+		},
+	})
 }

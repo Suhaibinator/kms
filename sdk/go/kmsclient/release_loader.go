@@ -1111,6 +1111,7 @@ func (l *ReleaseLoader) watchLoop(ctx context.Context, ns namespaceRef, events c
 	attempt := 0
 	stopping := false
 	for ctx.Err() == nil {
+		renewed := l.client.renewalSignal()
 		receivedEvent, stopped, err := l.watchSession(ctx, ns, events, gracefulStop)
 		if stopped {
 			return nil
@@ -1122,6 +1123,13 @@ func (l *ReleaseLoader) watchLoop(ctx context.Context, ns namespaceRef, events c
 			// The one immediate graceful-shutdown reconnect failed. There is
 			// no live stream on which the queued acknowledgement can be sent.
 			return nil
+		}
+		select {
+		case <-renewed:
+			attempt = 0
+			l.recordReconnect()
+			continue
+		default:
 		}
 		if terminalReleaseWatchError(err) {
 			return mapError(err)
@@ -1141,6 +1149,9 @@ func (l *ReleaseLoader) watchLoop(ctx context.Context, ns namespaceRef, events c
 		case <-gracefulStop:
 			timer.Stop()
 			stopping = true
+		case <-renewed:
+			timer.Stop()
+			attempt = 0
 		case <-timer.C:
 		}
 	}
