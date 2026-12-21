@@ -645,19 +645,14 @@ secret without its binding key). Their secret and administrative actions
 still follow the normal audit guarantees.
 
 **Delegating `admin:identity:cert` is delegating impersonation.** Whoever can
-issue a client certificate for identity *B* can authenticate *as* *B*. The
-server enforces the sharp boundary — `guardCertTarget` refuses any non-admin
-caller a certificate for an **admin-kind** target or for a target **outside the
-caller's own namespace** (`IssueIdentityCertificate` and
-`RevokeIdentityCertificate` both apply it; admins are unrestricted). What it
-cannot prevent is the inherent meaning of the grant *within* a namespace: a
-non-admin holding `admin:identity:cert` can mint a certificate for any
-**non-admin identity in its own namespace**, and thereby assume that identity's
-policy grants. Read the operation as "may assume any non-admin identity in the
-caller's home namespace," and do **not** delegate it in a namespace whose
-client identities are deliberately given *different* privileges from one
-another. The cross-namespace and admin-impersonation vectors are closed; the
-in-namespace lateral capability is the delegation itself.
+issue a certificate for a client can authenticate as that client. Limit
+delegation to namespaces whose clients can safely share privileges.
+Delegates can issue or revoke certificates only for clients in their own
+home namespace. Issuance also requires the delegate to authenticate with
+a local credential and the target to have external mTLS disabled. These
+extra restrictions leave delegated revocation available. Only an admin
+can add a local certificate to an external-enabled client. Admin certificates
+remain restricted to the offline CLI.
 
 **List authorization** is namespace-level, but operation checks still matter.
 The caller first needs the relevant `*:list` grant (or the implicit home
@@ -873,9 +868,12 @@ request therefore never reads as a failed login in the audit log, while a
 stale or revoked credential still leaves a trace an operator can act on.
 
 **External mTLS requires auditing.** Registration and opt-in changes commit
-with their audit record. Admission requires a durable `auth.success` row
-even if general auditing is off. External certificate failures remain denied
-if an audit write fails. The [operator guide](external-mtls.md#audit-and-troubleshooting)
+with their audit record. Each new or resumed TLS connection requires one
+durable `auth.success` row before its first successful external admission,
+even if general auditing is off. Later requests still check current access.
+KMS counts every refusal and rate-limits failure rows across both listeners.
+A skipped or failed audit write never turns a refusal into a grant.
+The [operator guide](external-mtls.md#audit-and-troubleshooting)
 describes trust revisions, certificate fields and unverified TLS claims.
 
 Certificate issuance is audited on both paths: the refused online attempt as

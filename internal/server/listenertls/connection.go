@@ -5,7 +5,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net"
-	"sync/atomic"
 	"time"
 
 	"github.com/Suhaibinator/kms/internal/core"
@@ -18,7 +17,7 @@ type Conn struct {
 	net.Conn
 	snapshot      *externalmtls.Snapshot
 	resumedChains [][]*x509.Certificate
-	identityID    atomic.Int64
+	binding       core.ExternalBinding
 }
 
 // Credentials adds chain evidence only for a verified TLS peer.
@@ -27,7 +26,7 @@ func (c *Conn) Credentials(in *core.CredentialInput, state *tls.ConnectionState)
 		return
 	}
 	in.External = c.snapshot
-	in.ExternalIdentityID = &c.identityID
+	in.ExternalBinding = &c.binding
 	in.VerifiedChains = state.VerifiedChains
 	if state.DidResume {
 		in.VerifiedChains = c.resumedChains

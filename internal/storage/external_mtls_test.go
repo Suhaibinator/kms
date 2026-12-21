@@ -86,6 +86,45 @@ func TestExternalMTLSAuditFailureRollsBack(t *testing.T) {
 	}
 }
 
+func TestExternalMTLSRejectsMalformedAudit(t *testing.T) {
+	st := newStore(t)
+	ctx := t.Context()
+	in := CreateIdentityParams{Name: "workload", Kind: domain.IdentityKindClient, ExternalMTLS: true}
+	for field, invalidate := range map[string]func(*domain.AuditEvent){
+		"actor":    func(ev *domain.AuditEvent) { ev.ActorIdentity = "" },
+		"event":    func(ev *domain.AuditEvent) { ev.EventType = "identity.read" },
+		"resource": func(ev *domain.AuditEvent) { ev.ResourceType = "other" },
+		"target":   func(ev *domain.AuditEvent) { ev.ResourceKey = "other" },
+		"decision": func(ev *domain.AuditEvent) { ev.Decision = "deny" },
+	} {
+		ev := identityAudit(in.Name)
+		invalidate(&ev)
+		in.Audit = &ev
+		_, err := st.CreateIdentity(ctx, in)
+		mustErrIs(t, err, ErrRequiredAuditUnavailable, field)
+	}
+	_, err := st.GetIdentityForAuth(ctx, in.Name)
+	mustErrIs(t, err, domain.ErrNotFound, "failed registration")
+
+	ns := domain.NamespaceRef{Env: "prod", App: "billing"}
+	seedNS(t, st, ns.Env, ns.App)
+	client, err := st.CreateIdentity(ctx, CreateIdentityParams{
+		Name: in.Name, Kind: in.Kind, Namespace: &ns,
+		Cert: &domain.IdentityCert{Serial: "01", Fingerprint: "fp"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = st.SetIdentityExternalMTLS(ctx, in.Name, true, identityAudit("other"))
+	mustErrIs(t, err, ErrRequiredAuditUnavailable, "opt-in for wrong target")
+	if n := auditCount(t, st); n != 0 {
+		t.Fatalf("malformed events produced %d audit entries", n)
+	}
+	if id, err := st.GetIdentityForAuth(ctx, in.Name); err != nil || !reflect.DeepEqual(id, client) {
+		t.Fatalf("lookup after rejected opt-in = %+v, %v", id, err)
+	}
+}
+
 func TestExternalMTLSBaseline5Upgrade(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "kms.db")
 	st, err := Open(path)
@@ -143,6 +182,9 @@ func TestExternalMTLSBaseline5Upgrade(t *testing.T) {
 	}
 	if id, err := upgraded.GetIdentityByTokenHash(ctx, hash); err != nil || !id.ExternalMTLS || id.ID != before.ID {
 		t.Fatalf("token lookup after opt-in = %+v, %v", id, err)
+	}
+	if id, err := upgraded.GetIdentityForAuth(ctx, in.Name); err != nil || !id.ExternalMTLS || id.ID != before.ID || id.Certs != nil {
+		t.Fatalf("auth lookup after opt-in = %+v, %v", id, err)
 	}
 	if id, err := upgraded.GetIdentityByName(ctx, in.Name); err != nil || !id.ExternalMTLS || !reflect.DeepEqual(id.Certs, before.Certs) {
 		t.Fatalf("certificate lookup after opt-in = %+v, %v", id, err)

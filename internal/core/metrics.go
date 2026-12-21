@@ -127,6 +127,7 @@ const (
 	LimiterVerifyDefaultsRequests = "verify_defaults_requests"
 	LimiterVerifyDefaultsMismatch = "verify_defaults_mismatch"
 	LimiterBindingCohortPreview   = "binding_cohort_preview"
+	LimiterExternalRefusalAudit   = "external_mtls_refusal_audit"
 )
 
 // Audit decisions as written to domain.AuditEvent.Decision.

@@ -194,6 +194,7 @@ var LimiterNames = []string{
 	core.LimiterVerifyDefaultsRequests,
 	core.LimiterVerifyDefaultsMismatch,
 	core.LimiterBindingCohortPreview,
+	core.LimiterExternalRefusalAudit,
 }
 
 var limiterSet = stringSet(LimiterNames)

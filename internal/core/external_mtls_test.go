@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -88,7 +87,7 @@ func externalFixture(t *testing.T) (*Service, *fakeStore, CredentialInput, func(
 	s := newTestService(store)
 	s.SetExternalMTLS(load("app", ""))
 	in := CredentialInput{
-		External: s.ExternalMTLS(), VerifiedChains: chains, ExternalIdentityID: new(atomic.Int64),
+		External: s.ExternalMTLS(), VerifiedChains: chains, ExternalBinding: new(ExternalBinding),
 		PeerCert: leaf, RemoteAddr: "192.0.2.1", UserAgent: "test", RequestID: "auth-test",
 	}
 	return s, store, in, load
@@ -178,7 +177,7 @@ func TestExternalRequestAndStream(t *testing.T) {
 		t.Fatalf("home grant on existing stream: %v", err)
 	}
 	current := in
-	current.External, current.ExternalIdentityID = next, new(atomic.Int64)
+	current.External, current.ExternalBinding = next, new(ExternalBinding)
 	second, err := s.ResolvePrincipal(ctx, current)
 	if err != nil || second.Identity.Name != "other" {
 		t.Fatalf("new connection: %+v %v", second, err)
@@ -303,18 +302,39 @@ func TestExternalMandatoryAudit(t *testing.T) {
 	}
 	assertMetadata(t, requireLastAudit(t, store, "external_mtls.reload", "allow"), in.External.Status().Revision)
 	store.auditErr = errors.New("audit offline")
-	if _, err := s.ResolvePrincipal(ctx, in); !errors.Is(err, domain.ErrFailedPrecondition) {
-		t.Fatalf("unaudited success: %v", err)
+	for range 2 {
+		if _, err := s.ResolvePrincipal(ctx, in); !errors.Is(err, domain.ErrUnauthenticated) || strings.Contains(err.Error(), "audit") {
+			t.Fatalf("unaudited success should be a generic refusal: %v", err)
+		}
+		if in.ExternalBinding.identityID.Load() != 0 {
+			t.Fatal("failed audit published an identity")
+		}
 	}
 	if err := s.AuditExternalMTLSReload(ctx, in.External.Status()); !errors.Is(err, domain.ErrFailedPrecondition) {
 		t.Fatalf("unaudited reload: %v", err)
 	}
-	expectCount(t, m, "audit_write_failed", 2)
+	expectCount(t, m, "audit_write_failed", 3)
+	store.auditErr = nil
+	if _, err := s.ResolvePrincipal(ctx, in); err != nil {
+		t.Fatalf("retry after recovery: %v", err)
+	}
+	store.auditErr = errors.New("audit offline")
+	if _, err := s.ResolvePrincipal(ctx, in); err != nil {
+		t.Fatalf("already audited connection: %v", err)
+	}
+	in.ExternalBinding = new(ExternalBinding)
+	if _, err := s.ResolvePrincipal(ctx, in); !errors.Is(err, domain.ErrUnauthenticated) {
+		t.Fatalf("new connection needs its own audit: %v", err)
+	}
+	expectCount(t, m, "audit:auth.success:allow", 1)
+	expectCount(t, m, "audit_write_failed", 4)
 }
 
 func TestExternalConcurrentFirstRequests(t *testing.T) {
 	ctx := context.Background()
 	s, store, in, _ := externalFixture(t)
+	m := newRecordingMetrics()
+	s.SetMetrics(m)
 	id := store.addIdentity("app", domain.IdentityKindClient, "")
 	if err := s.SetIdentityExternalMTLS(ctx, adminPrincipal(), "app", true); err != nil {
 		t.Fatal(err)
@@ -332,7 +352,50 @@ func TestExternalConcurrentFirstRequests(t *testing.T) {
 		})
 	}
 	wg.Wait()
-	if in.ExternalIdentityID.Load() != id.ID {
-		t.Fatalf("pinned identity = %v", in.ExternalIdentityID.Load())
+	expectCount(t, m, "audit:auth.success:allow", 1)
+	if got := in.ExternalBinding.identityID.Load(); got != id.ID {
+		t.Fatalf("pinned identity = %v", got)
 	}
+}
+
+func TestExternalRefusalAuditBudgets(t *testing.T) {
+	s, store, in, _ := externalFixture(t)
+	s.SetAuditEnabled(false)
+	m := newRecordingMetrics()
+	s.SetMetrics(m)
+	now := time.Now()
+	s.external.refusalsByIP.SetNow(func() time.Time { return now })
+	s.external.refusalsTotal.SetNow(func() time.Time { return now })
+	fail := &tls.CertificateVerificationError{UnverifiedCertificates: []*x509.Certificate{in.PeerCert}, Err: x509.UnknownAuthorityError{Cert: in.PeerCert}}
+	for i := range 20 {
+		s.AuditTLSFailure(t.Context(), fmt.Sprintf("192.0.2.1:%d", 3000+i), fail)
+	}
+	s.SetExternalMTLS(in.External)
+	// Raw HTTP IPs, gRPC host:port and mapped IPv4 share one bucket.
+	for _, remote := range []string{"192.0.2.1", "[::ffff:192.0.2.1]:443"} {
+		in.RemoteAddr = remote
+		if _, err := s.ResolvePrincipal(t.Context(), in); !errors.Is(err, domain.ErrUnauthenticated) {
+			t.Fatalf("suppressed audit changed admission: %v", err)
+		}
+	}
+	expectCount(t, m, "audit:auth.failure:deny", 20)
+	for i := range 21 {
+		s.AuditTLSFailure(t.Context(), fmt.Sprintf("[2001:db8::%x]:8443", i+1), fail)
+	}
+	expectCount(t, m, "audit:auth.failure:deny", 40)
+	expectCount(t, m, "rate_limited:"+LimiterExternalRefusalAudit, 3)
+	expectCount(t, m, "auth_failure:mtls", 43)
+
+	// The refusal budget cannot block success audits.
+	store.addIdentity("app", domain.IdentityKindClient, "")
+	if err := s.SetIdentityExternalMTLS(t.Context(), adminPrincipal(), "app", true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ResolvePrincipal(t.Context(), in); err != nil {
+		t.Fatal(err)
+	}
+	expectCount(t, m, "audit:auth.success:allow", 1)
+	now = now.Add(6 * time.Second)
+	s.AuditTLSFailure(t.Context(), "192.0.2.1:9000", fail)
+	expectCount(t, m, "audit:auth.failure:deny", 41)
 }

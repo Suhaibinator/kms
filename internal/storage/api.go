@@ -236,6 +236,32 @@ type CreateIdentityParams struct {
 	Audit        *domain.AuditEvent
 }
 
+// Validate checks credential eligibility and the audit required on external
+// registration before a store changes any state.
+func (p CreateIdentityParams) Validate() error {
+	if p.ExternalMTLS {
+		if p.Kind != domain.IdentityKindClient || p.TokenHash != nil || p.Cert != nil {
+			return domain.Errorf(domain.ErrInvalidArgument, "external mTLS registration requires a client without local credentials")
+		}
+		if p.Audit == nil {
+			return ErrRequiredAuditUnavailable
+		}
+	}
+	if p.Audit != nil {
+		return ValidateIdentityAudit(p.Name, *p.Audit)
+	}
+	return nil
+}
+
+// ValidateIdentityAudit requires an allow event for the identity being changed.
+func ValidateIdentityAudit(name string, audit domain.AuditEvent) error {
+	if audit.EventType != "identity.write" || audit.ResourceType != domain.ResourceIdentity ||
+		audit.ResourceKey != name || audit.Decision != "allow" || audit.ActorIdentity == "" {
+		return ErrRequiredAuditUnavailable
+	}
+	return nil
+}
+
 // CAKeyRecord is one built-in CA key. Private key material is envelope-encrypted
 // under a KEK; the storage layer never sees plaintext. CertPEM is public.
 type CAKeyRecord struct {
@@ -421,6 +447,9 @@ type Store interface {
 	// only matches identities that carry a token hash (cert-only identities are
 	// never returned); certs are omitted (hot auth path).
 	GetIdentityByTokenHash(ctx context.Context, tokenHash []byte) (domain.Identity, error)
+	// GetIdentityForAuth loads the current identity and namespace binding by
+	// name without fetching certificate summaries.
+	GetIdentityForAuth(ctx context.Context, name string) (domain.Identity, error)
 	// GetIdentityByName returns the identity including its issued certificate
 	// summaries and namespace binding (admin-facing view).
 	GetIdentityByName(ctx context.Context, name string) (domain.Identity, error)

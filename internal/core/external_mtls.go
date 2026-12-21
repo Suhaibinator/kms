@@ -6,20 +6,32 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/Suhaibinator/kms/internal/domain"
 	"github.com/Suhaibinator/kms/internal/externalmtls"
+	"github.com/Suhaibinator/kms/internal/ratelimit"
 )
+
+// ExternalBinding belongs to a single TLS connection. A nonzero ID means the
+// first successful authentication was durably audited. It never changes.
+type ExternalBinding struct {
+	first      sync.Mutex
+	identityID atomic.Int64
+}
 
 // The handshake snapshot chooses the identity. The live snapshot only narrows
 // access (for example when an operator adds a denial or removes a CA).
 type externalTrust struct {
-	mu       sync.RWMutex
-	snapshot *externalmtls.Snapshot
-	last     map[externalMapping]externalSuccess
+	mu            sync.RWMutex
+	snapshot      *externalmtls.Snapshot
+	last          map[externalMapping]externalSuccess
+	refusalsByIP  *ratelimit.Limiter
+	refusalsTotal *ratelimit.Limiter
 }
 
 type externalMapping struct{ anchor, uri, identity string }
@@ -117,23 +129,37 @@ func (s *Service) resolveExternal(ctx context.Context, in CredentialInput, p ext
 		RemoteAddr: in.RemoteAddr, UserAgent: in.UserAgent, RequestID: in.RequestID,
 		Serial: p.Serial, Fingerprint: p.Fingerprint, external: &p,
 	}
-	if reason == "" {
-		pr.Identity, reason = s.checkExternal(ctx, pr)
-	}
-	if reason == "" {
-		// Pin the database row, not just its name. Two concurrent first RPCs
-		// must agree on the winner, including across identity recreation.
-		pin := in.ExternalIdentityID
-		if pin == nil || (!pin.CompareAndSwap(0, pr.Identity.ID) && pin.Load() != pr.Identity.ID) {
-			reason = "identity_changed"
-		}
-	}
 	if reason != "" {
 		return Principal{}, s.rejectExternal(ctx, pr, reason)
 	}
-	if err := s.auditExternal(ctx, pr, "authenticated", true); err != nil {
-		return Principal{}, err
+	pin := in.ExternalBinding
+	if pin == nil {
+		return Principal{}, s.rejectExternal(ctx, pr, "identity_changed")
 	}
+	// Concurrent first requests must wait for a committed success before
+	// proceeding. Run the live checks after waiting. Once pinned, every
+	// request still checks current access but needs no lock or audit write.
+	if pin.identityID.Load() == 0 {
+		pin.first.Lock()
+		defer pin.first.Unlock()
+	}
+	pr.Identity, reason = s.checkExternal(ctx, pr)
+	if reason != "" {
+		return Principal{}, s.rejectExternal(ctx, pr, reason)
+	}
+	if id := pin.identityID.Load(); id != 0 {
+		if id != pr.Identity.ID {
+			return Principal{}, s.rejectExternal(ctx, pr, "identity_changed")
+		}
+		return pr, nil
+	}
+	if err := s.auditExternal(ctx, pr, "authenticated", true); err != nil {
+		// auditRequiredStrict logs the failure. Keep the connection unbound
+		// for a retry and return the same error as any other refusal.
+		s.m().AuthFailure(AuthFailureMTLS)
+		return Principal{}, domain.Errorf(domain.ErrUnauthenticated, "invalid credentials")
+	}
+	pin.identityID.Store(pr.Identity.ID)
 	s.recordExternalSuccess(p)
 	return pr, nil
 }
@@ -148,7 +174,7 @@ func (s *Service) checkExternal(ctx context.Context, pr Principal) (domain.Ident
 	if reason := s.ExternalMTLS().Check(p, s.now()); reason != "" {
 		return domain.Identity{}, reason
 	}
-	id, err := s.store.GetIdentityByName(ctx, p.Identity)
+	id, err := s.store.GetIdentityForAuth(ctx, p.Identity)
 	switch {
 	case errors.Is(err, domain.ErrNotFound):
 		return domain.Identity{}, "identity_missing"
@@ -189,8 +215,27 @@ func (s *Service) rejectExternal(ctx context.Context, pr Principal, reason strin
 	}
 	// A failed audit write is already logged and metered by auditRequiredStrict.
 	// Deny even if no record could be written.
-	_ = s.auditExternal(ctx, pr, reason, false)
+	if s.allowExternalRefusalAudit(pr.RemoteAddr) {
+		_ = s.auditExternal(ctx, pr, reason, false)
+	}
 	return domain.Errorf(domain.ErrUnauthenticated, "invalid credentials")
+}
+
+// Share the failure budget across TLS handshakes, requests and streams.
+// Ignore ephemeral ports, normalize mapped IPv4 and group unknown peers.
+// All failures are still counted, including those without a durable row.
+func (s *Service) allowExternalRefusalAudit(remote string) bool {
+	var ip netip.Addr
+	if peer, err := netip.ParseAddrPort(remote); err == nil {
+		ip = peer.Addr()
+	} else {
+		ip, _ = netip.ParseAddr(remote)
+	}
+	if s.external.refusalsByIP.Allow(ip.WithZone("").Unmap().String()) && s.external.refusalsTotal.Allow("") {
+		return true
+	}
+	s.m().RateLimited(LimiterExternalRefusalAudit)
+	return false
 }
 
 func (s *Service) auditExternal(ctx context.Context, pr Principal, reason string, allowed bool) error {
@@ -238,6 +283,9 @@ func (s *Service) AuditTLSFailure(ctx context.Context, remote string, err error)
 		return
 	}
 	s.m().AuthFailure(AuthFailureMTLS)
+	if !s.allowExternalRefusalAudit(remote) {
+		return
+	}
 	meta := map[string]string{
 		"method": "mtls", "source": "tls", "verified": "false",
 		"reason": "certificate_verification_failed", "identity": "", "anchor": "",

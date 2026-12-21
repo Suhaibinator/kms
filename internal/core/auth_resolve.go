@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/x509"
 	"strings"
-	"sync/atomic"
 
 	"github.com/Suhaibinator/kms/internal/domain"
 	"github.com/Suhaibinator/kms/internal/externalmtls"
@@ -23,14 +22,14 @@ type CredentialInput struct {
 	// none. Transports must only pass a certificate with a verified chain.
 	PeerCert *x509.Certificate
 	// These fields travel together from one TLS connection. External is the
-	// snapshot selected by its handshake. ExternalIdentityID starts at zero
-	// and pins the first successful resolution, even on a multiplexed channel.
-	External           *externalmtls.Snapshot
-	VerifiedChains     [][]*x509.Certificate
-	ExternalIdentityID *atomic.Int64
-	RemoteAddr         string
-	UserAgent          string
-	RequestID          string
+	// snapshot selected by its handshake. The binding pins the first audited
+	// identity, even on a multiplexed channel.
+	External        *externalmtls.Snapshot
+	VerifiedChains  [][]*x509.Certificate
+	ExternalBinding *ExternalBinding
+	RemoteAddr      string
+	UserAgent       string
+	RequestID       string
 }
 
 // ResolvePrincipal verifies the presented credentials and combines them into a

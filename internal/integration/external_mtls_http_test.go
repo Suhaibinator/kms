@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"database/sql"
 	"encoding/json/v2"
 	"fmt"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"github.com/Suhaibinator/kms/internal/externalmtls"
 	"github.com/Suhaibinator/kms/internal/server/httpserver"
 	"github.com/Suhaibinator/kms/internal/server/listenertls"
+	"github.com/Suhaibinator/kms/internal/storage"
 )
 
 // A resumed session carries the same leaf as the old connection, yet its
@@ -131,7 +133,7 @@ func checkExternalHTTP(t *testing.T, ver uint16, proto int) {
 		if resp.ProtoMajor != proto || resp.TLS.DidResume != resumed {
 			t.Fatalf("protocol %s, resumed=%t, expected HTTP/%d resumed=%t", resp.Proto, resp.TLS.DidResume, proto, resumed)
 		}
-		if want == "" && resp.StatusCode == http.StatusUnauthorized {
+		if want == "" && resp.StatusCode == http.StatusUnauthorized && !strings.Contains(string(data), "audit") {
 			return
 		}
 		var out struct {
@@ -143,11 +145,28 @@ func checkExternalHTTP(t *testing.T, ver uint16, proto int) {
 		}
 	}
 	old := newClient()
+	// A failed mandatory insert must produce the same 401 as a refused
+	// mapping. A retry on the same connection must still earn its pin.
+	h.withRawDB(func(db *sql.DB) {
+		if _, err := db.ExecContext(t.Context(), `CREATE TRIGGER fail_auth BEFORE INSERT ON audit_events
+			WHEN NEW.event_type = 'auth.success' BEGIN SELECT RAISE(ABORT, 'audit offline'); END`); err != nil {
+			t.Fatal(err)
+		}
+		check(old, "", false)
+		check(old, "", false)
+		if _, err := db.ExecContext(t.Context(), "DROP TRIGGER fail_auth"); err != nil {
+			t.Fatal(err)
+		}
+	})
 	check(old, "alice", false)
 	publish("bob", ca)
 	fresh := newClient()
 	check(fresh, "bob", true)
 	check(old, "alice", false)
+	rows, _, err := h.store.ListAudit(t.Context(), domain.AuditFilter{EventType: "auth.success"}, storage.ListPage{Limit: 3})
+	if err != nil || len(rows) != 2 || rows[0].ActorIdentity != "bob" || rows[1].ActorIdentity != "alice" {
+		t.Fatalf("expected one success per connection, including resumption: %+v, %v", rows, err)
+	}
 	// The pin determines real permissions as well as the whoami response.
 	// Only Alice has an implicit home grant and neither client can write.
 	for _, tc := range []struct {

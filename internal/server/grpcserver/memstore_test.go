@@ -5,11 +5,13 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json/v2"
+	"errors"
 	"maps"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/Suhaibinator/kms/internal/crypto"
@@ -181,6 +183,33 @@ func (m *memStore) Backup(context.Context, string) error { return nil }
 
 // --- identities ---
 
+func TestMemStoreIdentityAuditAtomicity(t *testing.T) {
+	ctx := t.Context()
+	m := newMemStore()
+	cert := &domain.IdentityCert{Serial: "01"}
+	if _, err := m.CreateIdentity(ctx, storage.CreateIdentityParams{Name: "existing", Kind: domain.IdentityKindClient, Cert: cert}); err != nil {
+		t.Fatal(err)
+	}
+	ev := domain.AuditEvent{
+		EventType: "identity.write", ResourceType: domain.ResourceIdentity, ResourceKey: "workload",
+		Decision: "allow", ActorIdentity: "operator",
+	}
+	in := storage.CreateIdentityParams{Name: ev.ResourceKey, Kind: domain.IdentityKindClient, Cert: cert, Audit: &ev}
+	if _, err := m.CreateIdentity(ctx, in); !errors.Is(err, domain.ErrAlreadyExists) {
+		t.Fatalf("duplicate certificate = %v", err)
+	}
+	in.ExternalMTLS = true
+	if _, err := m.CreateIdentity(ctx, in); !errors.Is(err, domain.ErrInvalidArgument) {
+		t.Fatalf("external registration with local certificate = %v", err)
+	}
+	if err := m.SetIdentityExternalMTLS(ctx, "existing", true, ev); !errors.Is(err, storage.ErrRequiredAuditUnavailable) {
+		t.Fatalf("opt-in with audit for another client = %v", err)
+	}
+	if len(m.audit) != 0 || len(m.identities) != 1 || m.identities[0].ExternalMTLS {
+		t.Fatal("failed mutations left state or audit entries")
+	}
+}
+
 func (m *memStore) GetIdentityByTokenHash(_ context.Context, hash []byte) (domain.Identity, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -198,10 +227,18 @@ func (m *memStore) GetIdentityByTokenHash(_ context.Context, hash []byte) (domai
 func (m *memStore) CreateIdentity(_ context.Context, params storage.CreateIdentityParams) (domain.Identity, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := params.Validate(); err != nil {
+		return domain.Identity{}, err
+	}
 	if m.identityByNameLocked(params.Name) != nil {
 		return domain.Identity{}, domain.Errorf(domain.ErrAlreadyExists, "identity %s", params.Name)
 	}
-	if params.ExternalMTLS && (params.Audit == nil || m.appendAuditLocked(*params.Audit) != nil) {
+	if params.Cert != nil {
+		if _, exists := m.certs[params.Cert.Serial]; exists {
+			return domain.Identity{}, domain.Errorf(domain.ErrAlreadyExists, "certificate %s", params.Cert.Serial)
+		}
+	}
+	if params.Audit != nil && m.appendAuditLocked(*params.Audit) != nil {
 		return domain.Identity{}, storage.ErrRequiredAuditUnavailable
 	}
 	id := &domain.Identity{
@@ -218,12 +255,17 @@ func (m *memStore) CreateIdentity(_ context.Context, params storage.CreateIdenti
 		m.tokenIndex[hex.EncodeToString(params.TokenHash)] = params.Name
 	}
 	if params.Cert != nil {
-		if _, exists := m.certs[params.Cert.Serial]; exists {
-			m.identities = m.identities[:len(m.identities)-1]
-			delete(m.tokenIndex, hex.EncodeToString(params.TokenHash))
-			return domain.Identity{}, domain.Errorf(domain.ErrAlreadyExists, "certificate %s", params.Cert.Serial)
-		}
 		m.certs[params.Cert.Serial] = &certRow{identityName: params.Name, cert: *params.Cert}
+	}
+	return *id, nil
+}
+
+func (m *memStore) GetIdentityForAuth(_ context.Context, name string) (domain.Identity, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := m.identityByNameLocked(name)
+	if id == nil {
+		return domain.Identity{}, domain.ErrNotFound
 	}
 	return *id, nil
 }
@@ -293,6 +335,9 @@ func (m *memStore) SetIdentityExternalMTLS(_ context.Context, name string, enabl
 	}
 	if id.Kind != domain.IdentityKindClient {
 		return domain.ErrInvalidArgument
+	}
+	if err := storage.ValidateIdentityAudit(name, audit); err != nil {
+		return err
 	}
 	if err := m.appendAuditLocked(audit); err != nil {
 		return storage.ErrRequiredAuditUnavailable

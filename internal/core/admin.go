@@ -470,6 +470,12 @@ func (s *Service) externalIdentityMutationResult(err error) error {
 	return err
 }
 
+func (s *Service) denyDelegatedCert(ctx context.Context, pr Principal, eventType, name, reason string) error {
+	s.auditName(ctx, pr, eventType, domain.ResourceIdentity, name, "deny",
+		map[string]string{"operation": domain.OpAdminIdentityCert, "reason": reason})
+	return domain.Errorf(domain.ErrPermissionDenied, "access denied")
+}
+
 // guardCertTarget restricts a certificate operation reached via the delegated
 // admin:identity:cert op (a non-admin caller) to safe targets. Without it,
 // holding that op would be a full privilege escalation: the caller could mint a
@@ -481,17 +487,12 @@ func (s *Service) guardCertTarget(ctx context.Context, pr Principal, eventType s
 	if pr.IsAdmin() {
 		return nil
 	}
-	deny := func(reason string) error {
-		s.auditName(ctx, pr, eventType, domain.ResourceIdentity, target.Name, "deny",
-			map[string]string{"operation": domain.OpAdminIdentityCert, "reason": reason})
-		return domain.Errorf(domain.ErrPermissionDenied, "access denied")
-	}
 	if target.Kind == domain.IdentityKindAdmin {
-		return deny("admin_target")
+		return s.denyDelegatedCert(ctx, pr, eventType, target.Name, "admin_target")
 	}
 	home := pr.home()
 	if home == nil || target.Namespace == nil || *home != *target.Namespace {
-		return deny("cross_namespace")
+		return s.denyDelegatedCert(ctx, pr, eventType, target.Name, "cross_namespace")
 	}
 	return nil
 }
@@ -512,8 +513,8 @@ func certAuthzRef(pr Principal, name string) domain.Ref {
 
 // IssueIdentityCertificate mints an additional client certificate for an
 // existing client-kind identity (renewal/rollover). Available to admins, or to
-// identities granted admin:identity:cert (restricted to non-admin targets in
-// the caller's own namespace; see guardCertTarget). Admin-kind targets are
+// locally authenticated identities granted admin:identity:cert for clients
+// in their own namespace without external mTLS enabled. Admin-kind targets are
 // refused for every caller, admins included: an admin certificate is the
 // management plane's proof of possession and is minted only by the offline CLI
 // on the server host (IssueLocalAdminCertificate), so a stolen online admin
@@ -523,12 +524,22 @@ func (s *Service) IssueIdentityCertificate(ctx context.Context, pr Principal, na
 	if err := s.requireAdminOrOp(ctx, pr, domain.OpAdminIdentityCert, "identity.cert.issue", domain.ResourceIdentity, certAuthzRef(pr, name)); err != nil {
 		return nil, err
 	}
+	// A workload must never exchange an external grant for a credential
+	// that survives withdrawal of the external trust. Reject before lookup.
+	if pr.external != nil {
+		return nil, s.denyDelegatedCert(ctx, pr, "identity.cert.issue", name, "external_caller")
+	}
 	id, err := s.store.GetIdentityByName(ctx, name)
 	if err != nil {
 		return nil, err
 	}
 	if err := s.guardCertTarget(ctx, pr, "identity.cert.issue", id); err != nil {
 		return nil, err
+	}
+	// Only admins may add a local credential to an external client.
+	// Delegated revocation of existing credentials remains available.
+	if !pr.IsAdmin() && id.ExternalMTLS {
+		return nil, s.denyDelegatedCert(ctx, pr, "identity.cert.issue", name, "external_target")
 	}
 	if id.Kind == domain.IdentityKindAdmin {
 		s.auditName(ctx, pr, "identity.cert.issue", domain.ResourceIdentity, name, "deny",

@@ -157,6 +157,10 @@ func New(store storage.Store, logger *zap.Logger, version string) *Service {
 	}
 	s.auditEnabled.Store(true)
 	s.external.snapshot = externalmtls.Load("", nil)
+	// Refusal rows are limited independently of the admission decision.
+	// Keep both budgets across trust reloads.
+	s.external.refusalsByIP = ratelimit.New(10, 20)
+	s.external.refusalsTotal = ratelimit.New(120, 40)
 	s.adminRequireClientCert.Store(true)
 	s.verifyLimits.Store(newVerifyLimiters(DefaultVerifyDefaultsLimits()))
 	var h Hub = noopHub{}
