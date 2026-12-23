@@ -212,9 +212,16 @@ func (s *Service) ShipApplicationChange(ctx context.Context, pr Principal, in do
 		audit("deny", map[string]string{"reason": "validation_failed"})
 		return result, nil
 	}
-	selectors := append([]domain.ReleaseEntrySelector(nil), plan.selectors...)
+	// Keep the exact versions validated above. Re-resolving a movable label
+	// after the writes could ship a different value than the preview reports.
+	selectors := make([]domain.ReleaseEntrySelector, 0, len(candidate.Entries))
+	for _, pin := range resolved {
+		selectors = append(selectors, domain.ReleaseEntrySelector{
+			Alias: pin.Alias, Kind: pin.Kind, Ref: pin.Ref, Version: pin.Version,
+		})
+	}
 	for _, change := range plan.values {
-		version, revision, err := s.PutParameter(ctx, pr, change.ref, change.value, change.contentType, "{}")
+		version, revision, err := s.PutParameter(resolvedCtx, pr, change.ref, change.value, change.contentType, "{}")
 		if err != nil {
 			audit("error", map[string]string{"reason": "parameter_write_failed", "alias": change.alias})
 			return domain.ShipResult{}, err
@@ -227,7 +234,7 @@ func (s *Service) ShipApplicationChange(ctx context.Context, pr Principal, in do
 			}
 		}
 	}
-	release, err := s.CreateConfigurationRelease(ctx, pr, domain.CreateConfigurationReleaseInput{
+	release, err := s.CreateConfigurationRelease(resolvedCtx, pr, domain.CreateConfigurationReleaseInput{
 		Namespace: ns, Name: app.ReleaseName, SchemaVersion: app.SchemaVersion, Entries: selectors, Metadata: metadata,
 		RequireFirst: len(changes) == 0,
 	})
@@ -236,7 +243,7 @@ func (s *Service) ShipApplicationChange(ctx context.Context, pr Principal, in do
 		return domain.ShipResult{}, err
 	}
 	result.Release = &release
-	active, changed, err := s.ActivateConfigurationRelease(ctx, pr, applicationTrack(app, ns), release.Version, &activeVersion)
+	active, changed, err := s.ActivateConfigurationRelease(resolvedCtx, pr, applicationTrack(app, ns), release.Version, &activeVersion)
 	if err != nil {
 		var validationFailed *domain.ReleaseValidationFailedError
 		switch {
