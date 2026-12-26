@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Kbd } from "@/components/ui/kbd";
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { WorkspaceSwitcher } from "@/components/WorkspaceSwitcher";
 import { useAuth } from "@/context/AuthContext";
 import { displayNamespace } from "@/lib/format";
 import { links, type WorkspaceRef } from "@/lib/links";
@@ -140,6 +141,7 @@ function SidebarContent({
   shortcutLabel: string;
   namespace: WorkspaceRef | null;
 }) {
+  const router = useRouter();
   return (
     <>
       <Link href="/" className="sidebar-brand" onClick={onNavigate}>
@@ -149,6 +151,24 @@ function SidebarContent({
           <div className="brand-sub">Parameter &amp; Secret Store</div>
         </div>
       </Link>
+
+      {identity?.kind === "admin" ? (
+        <WorkspaceSwitcher
+          current={namespace}
+          onSwitch={(next) => {
+            // Keep the resource section, dropping keys, filters and actions from the old scope.
+            const section = groups
+              .flatMap((group) => group.items)
+              .find((item) => isActive(pathname, item));
+            const href =
+              pathname === "/applications/environment"
+                ? links.environment(next.app, next.env)
+                : (section?.withNamespace?.(next) ??
+                  links.application(next.app, { env: next.env }));
+            void router.push(href);
+          }}
+        />
+      ) : null}
 
       <button
         type="button"
