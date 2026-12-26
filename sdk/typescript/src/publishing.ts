@@ -65,8 +65,7 @@ export interface ValidationFailure<TValidationErrors extends PublicJsonValue> {
 }
 
 export type ValidationDecision<TValidationErrors extends PublicJsonValue> =
-  | ValidationSuccess
-  | ValidationFailure<TValidationErrors>;
+  ValidationSuccess | ValidationFailure<TValidationErrors>;
 
 export type AuthoritativeValidator<TPolicy, TInput, TValidationErrors extends PublicJsonValue> = (
   policy: Readonly<TPolicy>,
