@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	kmsv1 "github.com/Suhaibinator/kms/gen/kmsv1"
@@ -51,5 +52,20 @@ func TestReleasePinCLIUsesExactSessionAndGuard(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReleaseUnpinConfirmationDescribesFollowingActive(t *testing.T) {
+	stub := &releasePinCLIStub{calls: make(chan *kmsv1.SetReleasePinRequest, 1)}
+	c := newTestCLI()
+	c.dialOverride = startStubGRPC(t, func(s *grpc.Server) { kmsv1.RegisterConfigurationReleaseServiceServer(s, stub) })
+	c.isTTY = func() bool { return true }
+	c.Stdin = releaseStdinFile(t, "cancel\n")
+	code := c.Run([]string{"release", "unpin", "prod/app", "runtime", "--schema-version", "2", "--expected-pin-revision", "42", "--identity", "workload", "--client", "api", "--instance", "stable", "--session", "process-uuid", "--insecure"})
+	if code != exitUsage || len(stub.calls) != 0 {
+		t.Fatalf("cancelled unpin returned %d, calls = %d", code, len(stub.calls))
+	}
+	if !strings.Contains(c.stderr(), "follow the active release") || strings.Contains(c.stderr(), "release 0") || !strings.Contains(c.stderr(), "process-uuid") {
+		t.Fatalf("unpin prompt = %q", c.stderr())
 	}
 }

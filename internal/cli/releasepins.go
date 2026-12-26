@@ -50,11 +50,11 @@ func (c *CLI) cmdReleasePin(args []string, unpin bool) int {
 		return c.failErr("", err)
 	}
 	defer func() { _ = conn.Close() }()
-	ctx, cancel := callContext()
-	defer cancel()
 	rpc := kmsv1.NewConfigurationReleaseServiceClient(conn)
 	if version > 0 {
-		validation, err := rpc.ValidateRelease(cf.authCtx(ctx), &kmsv1.ValidateReleaseRequest{Namespace: ns, Name: pos[1], Version: version, SchemaVersion: &schema.value})
+		validateCtx, cancelValidate := callContext()
+		validation, err := rpc.ValidateRelease(cf.authCtx(validateCtx), &kmsv1.ValidateReleaseRequest{Namespace: ns, Name: pos[1], Version: version, SchemaVersion: &schema.value})
+		cancelValidate()
 		if err != nil {
 			return c.failErr("validate pin", err)
 		}
@@ -62,10 +62,16 @@ func (c *CLI) cmdReleasePin(args []string, unpin bool) int {
 			return c.failErr("validate pin", status.Error(codes.FailedPrecondition, "selected release is invalid"))
 		}
 	}
-	action := fmt.Sprintf("%s instance %s/%s session %s in %s schema %d to release %d", name, *client, *instance, *session, pos[0], schema.value, version)
+	target := fmt.Sprintf("to version %d", version)
+	if unpin {
+		target = "to follow the active release"
+	}
+	action := fmt.Sprintf("%s instance %s/%s session %s %s for %s schema %d in", name, *client, *instance, *session, target, pos[1], schema.value)
 	if ok, code := c.confirmDestructive(action, namespaceDisplay(ns)); !ok {
 		return code
 	}
+	ctx, cancel := callContext()
+	defer cancel()
 	out, err := rpc.SetReleasePin(cf.authCtx(ctx), &kmsv1.SetReleasePinRequest{Session: &kmsv1.ReleaseSessionRef{Namespace: ns, Name: pos[1], SchemaVersion: &schema.value, Identity: *identity, ClientName: *client, InstanceId: *instance, SessionId: *session}, Version: version, ExpectedPinRevision: &expected.value})
 	if err != nil {
 		return c.failErr("release "+name, err)
