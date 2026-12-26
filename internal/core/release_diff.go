@@ -186,11 +186,24 @@ func (s *Service) DiffConfigurationReleases(ctx context.Context, pr Principal, i
 			return domain.ReleaseDiff{}, err
 		}
 	}
-	from, err := s.resolveReleaseDiffSide(fromCtx, rs, "from", in.From, in.FromSelector)
+	// Both labels on one track must describe the same activation. A second
+	// read could observe a concurrent activation or rollback between sides.
+	fromActive, err := releaseDiffActive(fromCtx, rs, in.From)
 	if err != nil {
 		return domain.ReleaseDiff{}, err
 	}
-	to, err := s.resolveReleaseDiffSide(toCtx, rs, "to", in.To, in.ToSelector)
+	from, err := resolveReleaseDiffSide(fromCtx, rs, "from", in.From, in.FromSelector, fromActive)
+	if err != nil {
+		return domain.ReleaseDiff{}, err
+	}
+	toActive := fromActive
+	if in.To != in.From {
+		toActive, err = releaseDiffActive(toCtx, rs, in.To)
+		if err != nil {
+			return domain.ReleaseDiff{}, err
+		}
+	}
+	to, err := resolveReleaseDiffSide(toCtx, rs, "to", in.To, in.ToSelector, toActive)
 	if err != nil {
 		return domain.ReleaseDiff{}, err
 	}
@@ -218,20 +231,21 @@ func releaseDiffLabel(r domain.ConfigurationRelease) string {
 	return fmt.Sprintf("%s@%d:%d", r.Name, r.SchemaVersion, r.Version)
 }
 
+func releaseDiffActive(ctx context.Context, rs storage.ReleaseStore, track domain.ReleaseTrack) (*domain.ActiveConfigurationRelease, error) {
+	active, err := rs.GetActiveConfigurationRelease(ctx, track)
+	if errors.Is(err, domain.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &active, nil
+}
+
 // resolveReleaseDiffSide turns a selector into a release plus the track's
 // label facts. Not-found errors name the side so the console can say which
 // release is missing.
-func (s *Service) resolveReleaseDiffSide(ctx context.Context, rs storage.ReleaseStore, side string, track domain.ReleaseTrack, sel domain.ReleaseDiffSelector) (domain.ReleaseDiffSide, error) {
-	var active *domain.ActiveConfigurationRelease
-	current, err := rs.GetActiveConfigurationRelease(ctx, track)
-	switch {
-	case err == nil:
-		active = &current
-	case errors.Is(err, domain.ErrNotFound):
-	default:
-		return domain.ReleaseDiffSide{}, err
-	}
-
+func resolveReleaseDiffSide(ctx context.Context, rs storage.ReleaseStore, side string, track domain.ReleaseTrack, sel domain.ReleaseDiffSelector, active *domain.ActiveConfigurationRelease) (domain.ReleaseDiffSide, error) {
 	version := sel.Version
 	switch sel.Label {
 	case domain.LabelCurrent:
@@ -253,6 +267,7 @@ func (s *Service) resolveReleaseDiffSide(ctx context.Context, rs storage.Release
 	if active != nil && active.Release.Version == version {
 		release = active.Release
 	} else {
+		var err error
 		release, err = rs.GetConfigurationRelease(ctx, track, version)
 		if errors.Is(err, domain.ErrNotFound) {
 			return domain.ReleaseDiffSide{}, domain.Errorf(domain.ErrNotFound, "%s release %s@%d:%d not found", side, track.Name, track.SchemaVersion, version)
