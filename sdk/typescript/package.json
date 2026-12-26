@@ -110,7 +110,7 @@
     "server-only": "^0.0.1"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10",
+    "@biomejs/biome": "^2.6.12",
     "@playwright/test": "1.66.1",
     "@testing-library/react": "^16.3.3",
     "@types/node": "^26.6.12",
